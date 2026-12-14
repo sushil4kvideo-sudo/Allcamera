@@ -78,8 +78,10 @@ fun ApkImporterScreen(
     devices: List<VirtualDeviceProfile>,
     selectedDevice: VirtualDeviceProfile?,
     pendingInspection: Pair<android.net.Uri, ApkInspectionReport>?,
+    hasSampleGuestApk: Boolean = false,
     onSelectDevice: (String) -> Unit,
     onPickApkUri: (android.net.Uri) -> Unit,
+    onLoadSampleGuestApk: () -> Unit = {},
     onInstallApk: (VirtualDeviceProfile) -> Unit,
     onClearPending: () -> Unit,
     onBack: () -> Unit
@@ -146,6 +148,19 @@ fun ApkImporterScreen(
                         Spacer(Modifier.width(8.dp))
                         Text("Choose .apk File")
                     }
+                    if (hasSampleGuestApk) {
+                        OutlinedButton(
+                            onClick = onLoadSampleGuestApk,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .testTag("import_sample_guest_button")
+                        ) {
+                            Icon(Icons.Default.Android, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Inspect Bundled DroidSpace Sample Guest APK")
+                        }
+                    }
                 }
             }
 
@@ -182,12 +197,17 @@ fun ApkImporterScreen(
                         }
 
                         Text(
-                            "ABIs: ${report.supportedAbis.ifEmpty { listOf("Pure DEX / Arch-Independent") }.joinToString()} • DEX files: ${report.dexCount}",
+                            "ABIs: ${report.supportedAbis.ifEmpty { listOf("Pure DEX / Arch-Independent") }.joinToString()} • DEX: ${report.dexCount} • Splits: ${report.splitCount}",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        Text(
+                            "Components: ${report.activities.size} Activities • ${report.services.size} Services • ${report.receivers.size} Receivers • ${report.providers.size} Providers",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                         if (report.launchActivity != null) {
-                            Text("Launch Activity: ${report.launchActivity}", style = MaterialTheme.typography.labelSmall)
+                            Text("MAIN/LAUNCHER: ${report.launchActivity}", style = MaterialTheme.typography.labelSmall)
                         }
                         if (report.samsungFrameworkMarkers.isNotEmpty()) {
                             Text(
@@ -654,6 +674,18 @@ fun PermissionManagerScreen(
                 }
             } else {
                 items(sandboxPermissions, key = { "${it.packageName}_${it.permissionName}" }) { perm ->
+                    val tier = when {
+                        perm.permissionName.contains("MANAGE_VIRTUAL_MACHINE") ||
+                            perm.permissionName.contains("WRITE_SECURE_SETTINGS") ||
+                            perm.permissionName.contains("INTERACT_ACROSS_USERS") ||
+                            perm.permissionName.contains("PRIVILEGED") -> "PRIVILEGED (Unavailable without system UID)"
+                        perm.permissionName.endsWith(".INTERNET") ||
+                            perm.permissionName.endsWith(".ACCESS_NETWORK_STATE") ||
+                            perm.permissionName.endsWith(".VIBRATE") ||
+                            perm.permissionName.endsWith(".WAKE_LOCK") -> "NORMAL (Install-time)"
+                        else -> "DANGEROUS RUNTIME (Requires sandbox + host OS grant)"
+                    }
+                    val isPrivileged = tier.startsWith("PRIVILEGED")
                     Card(
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                         shape = RoundedCornerShape(14.dp)
@@ -667,10 +699,11 @@ fun PermissionManagerScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(perm.permissionName.substringAfterLast('.'), style = MaterialTheme.typography.titleMedium)
-                                Text("${perm.packageName} • ${perm.permissionName}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text("${perm.packageName} • $tier", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             Switch(
-                                checked = perm.grantedInSandbox,
+                                checked = perm.grantedInSandbox && !isPrivileged,
+                                enabled = !isPrivileged,
                                 onCheckedChange = { checked ->
                                     onToggleSandboxPermission(perm.deviceId, perm.packageName, perm.permissionName, checked)
                                 }

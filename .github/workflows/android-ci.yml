@@ -23,17 +23,66 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Run unit and Robolectric tests
+      - name: Clean workspace
+        run: ./gradlew clean --stacktrace
+
+      - name: Build Sample Guest Test APK
+        run: ./gradlew :guest_sample:assembleDebug --stacktrace
+
+      - name: Copy Sample Guest APK to App Test/Runtime Assets
+        run: |
+          mkdir -p app/src/main/assets
+          cp guest_sample/build/outputs/apk/debug/guest_sample-debug.apk app/src/main/assets/sample_guest.apk
+
+      - name: Run Unit and Robolectric Tests
         run: ./gradlew :app:testDebugUnitTest --stacktrace
+
+      - name: Compile Android Instrumentation Test APK
+        run: ./gradlew :app:assembleDebugAndroidTest --stacktrace
 
       - name: Build Debug APK
         run: ./gradlew :app:assembleDebug --stacktrace
 
-      - name: Build Unsigned Release APK
-        run: ./gradlew :app:assembleRelease --stacktrace || ./gradlew :app:assembleDebug
+      - name: Build Signed Release APK (when signing secrets configured)
+        if: ${{ secrets.KEYSTORE_BASE64 != '' && secrets.STORE_PASSWORD != '' && secrets.KEY_PASSWORD != '' }}
+        env:
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 --decode > "${{ github.workspace }}/release-upload-key.jks"
+          export KEYSTORE_PATH="${{ github.workspace }}/release-upload-key.jks"
+          ./gradlew :app:assembleRelease --stacktrace
+
+      - name: Build Genuine Unsigned Release APK (when no signing secrets configured)
+        if: ${{ secrets.KEYSTORE_BASE64 == '' || secrets.STORE_PASSWORD == '' || secrets.KEY_PASSWORD == '' }}
+        run: |
+          cat << 'EOF' > /tmp/ci-unsigned.init.gradle
+          gradle.beforeProject { proj ->
+            if (proj.name == "app") {
+              proj.plugins.withId("com.android.application") {
+                proj.androidComponents.finalizeDsl { ext ->
+                  ext.buildTypes.getByName("release").signingConfig = null
+                }
+              }
+            }
+          }
+          EOF
+          ./gradlew --init-script /tmp/ci-unsigned.init.gradle :app:assembleRelease --stacktrace
 
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: droid-space-debug-apk
           path: app/build/outputs/apk/debug/*.apk
+
+      - name: Upload Release APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: droid-space-release-apk
+          path: app/build/outputs/apk/release/*.apk
+
+      - name: Upload Sample Guest Test APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: droid-space-guest-sample-apk
+          path: guest_sample/build/outputs/apk/debug/*.apk

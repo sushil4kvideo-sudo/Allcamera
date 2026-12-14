@@ -7,14 +7,15 @@ import android.net.Uri
 import android.os.Build
 import com.example.core.model.ApkCompatibilityVerdict
 import com.example.core.model.ApkInspectionReport
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.util.zip.ZipFile
 
 /**
- * Inspects local APK archives using Android PackageManager archive APIs + ZIP/AXML/DEX scanning.
- * Detects native ARM64/32-bit ABIs, DEX count, permissions, and proprietary OEM dependencies
- * (such as Samsung SemCamera / sep_basic / com.samsung.android.camera).
+ * Inspects local APK archives (and split APK bundles) using Android PackageManager archive APIs
+ * plus BinaryXmlManifestParser + DEX/ABI scanning.
  */
 class ApkParser(private val context: Context) {
 
@@ -40,81 +41,96 @@ class ApkParser(private val context: Context) {
     ): ApkInspectionReport {
         require(apkFile.exists() && apkFile.length() > 0L) { "APK file is empty or unreadable." }
 
-        val pm = context.packageManager
-        val flags = PackageManager.GET_ACTIVITIES or
-            PackageManager.GET_SERVICES or
-            PackageManager.GET_PERMISSIONS or
-            PackageManager.GET_META_DATA or
-            PackageManager.GET_CONFIGURATIONS
-
-        val pkgInfo: PackageInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.PackageInfoFlags.of(flags.toLong()))
-        } else {
-            @Suppress("DEPRECATION")
-            pm.getPackageArchiveInfo(apkFile.absolutePath, flags)
-        } ?: error("Invalid APK archive: PackageManager could not parse AndroidManifest.")
-
-        pkgInfo.applicationInfo?.apply {
-            sourceDir = apkFile.absolutePath
-            publicSourceDir = apkFile.absolutePath
-        }
-
-        val packageName = pkgInfo.packageName ?: error("APK has no package name.")
-        val appName = pkgInfo.applicationInfo?.loadLabel(pm)?.toString()?.takeIf { it.isNotBlank() }
-            ?: packageName
-        val versionName = pkgInfo.versionName ?: "1.0"
-        val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            pkgInfo.longVersionCode
-        } else {
-            @Suppress("DEPRECATION")
-            pkgInfo.versionCode.toLong()
-        }
-
-        val minSdk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            pkgInfo.applicationInfo?.minSdkVersion ?: 24
-        } else {
-            24
-        }
-        val targetSdk = pkgInfo.applicationInfo?.targetSdkVersion ?: 34
-        val applicationClassName = pkgInfo.applicationInfo?.className
-        val launchActivity = pkgInfo.activities
-            ?.firstOrNull { it.enabled && it.name != null }
-            ?.name
-
-        val requestedPermissions = pkgInfo.requestedPermissions?.toList().orEmpty()
-        val usesLibraries = pkgInfo.applicationInfo?.sharedLibraryFiles?.toList().orEmpty()
-
         val abis = linkedSetOf<String>()
         var dexCount = 0
         val samsungMarkers = linkedSetOf<String>()
         val otherOemMarkers = linkedSetOf<String>()
+        var manifestSummary: ParsedManifestSummary? = null
+        var splitApkCount = 0
 
         ZipFile(apkFile).use { zip ->
             val entries = zip.entries()
             while (entries.hasMoreElements()) {
                 val entry = entries.nextElement()
                 val name = entry.name
-                if (name.startsWith("classes") && name.endsWith(".dex")) {
-                    dexCount++
-                    if (dexCount <= 3 && entry.size in 1..(12L * 1024 * 1024)) {
+                when {
+                    name.startsWith("classes") && name.endsWith(".dex") -> {
+                        dexCount++
+                        if (dexCount <= 4 && entry.size in 1..(16L * 1024 * 1024)) {
+                            zip.getInputStream(entry).use { stream ->
+                                val bytes = stream.readNBytesCompat(2 * 1024 * 1024)
+                                scanBytesForMarkers(bytes, samsungMarkers, otherOemMarkers)
+                            }
+                        }
+                    }
+                    name.startsWith("lib/") && name.endsWith(".so") -> {
+                        val parts = name.split("/")
+                        if (parts.size >= 3) abis.add(parts[1])
+                    }
+                    name == "AndroidManifest.xml" -> {
                         zip.getInputStream(entry).use { stream ->
                             val bytes = stream.readNBytesCompat(2 * 1024 * 1024)
+                            manifestSummary = BinaryXmlManifestParser.parse(bytes)
                             scanBytesForMarkers(bytes, samsungMarkers, otherOemMarkers)
                         }
                     }
-                } else if (name.startsWith("lib/") && name.endsWith(".so")) {
-                    val parts = name.split("/")
-                    if (parts.size >= 3) {
-                        abis.add(parts[1])
-                    }
-                } else if (name == "AndroidManifest.xml") {
-                    zip.getInputStream(entry).use { stream ->
-                        val bytes = stream.readNBytesCompat(1024 * 1024)
-                        scanBytesForMarkers(bytes, samsungMarkers, otherOemMarkers)
+                    name.endsWith(".apk") -> {
+                        splitApkCount++
                     }
                 }
             }
         }
+
+        val pm = context.packageManager
+        val flags = PackageManager.GET_ACTIVITIES or
+            PackageManager.GET_SERVICES or
+            PackageManager.GET_RECEIVERS or
+            PackageManager.GET_PROVIDERS or
+            PackageManager.GET_PERMISSIONS or
+            PackageManager.GET_META_DATA or
+            PackageManager.GET_CONFIGURATIONS
+
+        val pkgInfo: PackageInfo? = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.PackageInfoFlags.of(flags.toLong()))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageArchiveInfo(apkFile.absolutePath, flags)
+            }
+        }.getOrNull()
+
+        pkgInfo?.applicationInfo?.apply {
+            sourceDir = apkFile.absolutePath
+            publicSourceDir = apkFile.absolutePath
+        }
+
+        val packageName = pkgInfo?.packageName ?: manifestSummary?.packageName
+            ?: error("Invalid APK archive: missing AndroidManifest package name.")
+
+        val appName = pkgInfo?.applicationInfo?.loadLabel(pm)?.toString()?.takeIf { it.isNotBlank() }
+            ?: packageName
+        val versionName = pkgInfo?.versionName ?: "1.0"
+        val versionCode = if (pkgInfo != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pkgInfo.longVersionCode
+            else @Suppress("DEPRECATION") pkgInfo.versionCode.toLong()
+        } else 1L
+
+        val minSdk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            pkgInfo?.applicationInfo?.minSdkVersion ?: 24
+        } else 24
+        val targetSdk = pkgInfo?.applicationInfo?.targetSdkVersion ?: 34
+
+        val applicationClassName = manifestSummary?.applicationClassName
+            ?: pkgInfo?.applicationInfo?.className
+
+        // Prefer genuine MAIN/LAUNCHER activity resolved from BinaryXmlManifestParser
+        val launchActivity = manifestSummary?.mainLauncherActivity
+            ?: pkgInfo?.activities?.firstOrNull { it.enabled && it.name != null }?.name
+
+        val requestedPermissions = (manifestSummary?.permissions.orEmpty() +
+            pkgInfo?.requestedPermissions?.toList().orEmpty()).distinct()
+        val usesLibraries = (manifestSummary?.usesLibraries.orEmpty() +
+            pkgInfo?.applicationInfo?.sharedLibraryFiles?.toList().orEmpty()).distinct()
 
         if (packageName.startsWith("com.sec.android.app.camera") ||
             packageName.startsWith("com.samsung.android.")
@@ -153,7 +169,7 @@ class ApkParser(private val context: Context) {
             }
             else -> {
                 ApkCompatibilityVerdict.COMPATIBLE to
-                    "Standard ARM64/DEX package compatible with Droid Space no-root sandbox runtime."
+                    "Standard ARM64/DEX package (${dexCount} DEX, ${manifestSummary?.activities?.size ?: 0} activities, ${manifestSummary?.services?.size ?: 0} services) ready for sandbox execution."
             }
         }
 
@@ -180,7 +196,14 @@ class ApkParser(private val context: Context) {
             verdict = verdict,
             verdictReason = reason,
             isSamsungCameraPackage = packageName == "com.sec.android.app.camera" ||
-                samsungMarkers.any { it.contains("SemCamera", ignoreCase = true) || it.contains("samsung.android.camera", ignoreCase = true) }
+                samsungMarkers.any { it.contains("SemCamera", true) || it.contains("samsung.android.camera", true) },
+            services = manifestSummary?.services?.map { it.name }.orEmpty(),
+            receivers = manifestSummary?.receivers?.map { it.name }.orEmpty(),
+            providers = manifestSummary?.providers?.mapNotNull {
+                if (it.authorities != null) "${it.name}|${it.authorities}" else it.name
+            }.orEmpty(),
+            activities = manifestSummary?.activities?.map { it.name }.orEmpty(),
+            splitCount = splitApkCount
         )
     }
 
@@ -190,7 +213,7 @@ class ApkParser(private val context: Context) {
         otherOemMarkers: MutableSet<String>
     ) {
         val text = String(bytes, Charsets.ISO_8859_1)
-        val samsungChecks = listOf(
+        listOf(
             "SemCamera",
             "com.samsung.android.camera",
             "com/samsung/android/camera",
@@ -199,17 +222,15 @@ class ApkParser(private val context: Context) {
             "com.sec.android.app.camera",
             "semcamera",
             "SemFloatingFeature"
-        )
-        samsungChecks.forEach { marker ->
+        ).forEach { marker ->
             if (text.contains(marker)) samsungMarkers.add(marker)
         }
 
-        val oemChecks = listOf(
+        listOf(
             "miui.os.Build",
             "com.oplus.os",
             "com.huawei.android.app"
-        )
-        oemChecks.forEach { marker ->
+        ).forEach { marker ->
             if (text.contains(marker)) otherOemMarkers.add(marker)
         }
     }
@@ -223,9 +244,9 @@ class ApkParser(private val context: Context) {
         }.getOrNull()
     }
 
-    private fun java.io.InputStream.readNBytesCompat(maxBytes: Int): ByteArray {
+    private fun InputStream.readNBytesCompat(maxBytes: Int): ByteArray {
         val buffer = ByteArray(8192)
-        val out = java.io.ByteArrayOutputStream()
+        val out = ByteArrayOutputStream()
         var total = 0
         while (total < maxBytes) {
             val read = read(buffer, 0, minOf(buffer.size, maxBytes - total))

@@ -81,7 +81,11 @@ data class VirtualAppEntity(
     val isRunning: Boolean,
     val installedAt: Long,
     val lastLaunchedAt: Long?,
-    val lastCrashSummary: String?
+    val lastCrashSummary: String?,
+    val declaredActivitiesJson: String = "[]",
+    val declaredServicesJson: String = "[]",
+    val declaredReceiversJson: String = "[]",
+    val declaredProvidersJson: String = "[]"
 )
 
 @Entity(tableName = "virtual_permissions", primaryKeys = ["deviceId", "packageName", "permissionName"])
@@ -101,6 +105,14 @@ data class DiagnosticLogEntity(
     val detail: String,
     val status: String,
     val timestamp: Long
+)
+
+@Entity(tableName = "verification_checks")
+data class VerificationCheckEntity(
+    @PrimaryKey val key: String,
+    val status: String,
+    val detail: String,
+    val updatedAt: Long
 )
 
 class DroidSpaceConverters {
@@ -175,6 +187,9 @@ interface VirtualPermissionDao {
     @Query("SELECT * FROM virtual_permissions WHERE deviceId = :deviceId AND packageName = :packageName")
     suspend fun getPermissionsForApp(deviceId: String, packageName: String): List<VirtualPermissionEntity>
 
+    @Query("SELECT * FROM virtual_permissions WHERE deviceId = :deviceId AND packageName = :packageName AND permissionName = :permissionName LIMIT 1")
+    suspend fun getPermission(deviceId: String, packageName: String, permissionName: String): VirtualPermissionEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertPermission(entity: VirtualPermissionEntity)
 
@@ -197,14 +212,27 @@ interface DiagnosticLogDao {
     suspend fun clearLogs()
 }
 
+@Dao
+interface VerificationCheckDao {
+    @Query("SELECT * FROM verification_checks")
+    fun observeChecks(): Flow<List<VerificationCheckEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertCheck(entity: VerificationCheckEntity)
+
+    @Query("DELETE FROM verification_checks")
+    suspend fun clearChecks()
+}
+
 @Database(
     entities = [
         VirtualDeviceEntity::class,
         VirtualAppEntity::class,
         VirtualPermissionEntity::class,
-        DiagnosticLogEntity::class
+        DiagnosticLogEntity::class,
+        VerificationCheckEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 @TypeConverters(DroidSpaceConverters::class)
@@ -213,6 +241,7 @@ abstract class DroidSpaceDatabase : RoomDatabase() {
     abstract fun virtualAppDao(): VirtualAppDao
     abstract fun virtualPermissionDao(): VirtualPermissionDao
     abstract fun diagnosticLogDao(): DiagnosticLogDao
+    abstract fun verificationCheckDao(): VerificationCheckDao
 
     companion object {
         @Volatile
@@ -224,7 +253,7 @@ abstract class DroidSpaceDatabase : RoomDatabase() {
                     context.applicationContext,
                     DroidSpaceDatabase::class.java,
                     "droid_space.db"
-                ).build().also { INSTANCE = it }
+                ).fallbackToDestructiveMigration(dropAllTables = true).build().also { INSTANCE = it }
             }
         }
     }
@@ -318,7 +347,11 @@ fun VirtualAppEntity.toDomain(): VirtualAppInfo = VirtualAppInfo(
     isRunning = isRunning,
     installedAt = installedAt,
     lastLaunchedAt = lastLaunchedAt,
-    lastCrashSummary = lastCrashSummary
+    lastCrashSummary = lastCrashSummary,
+    declaredActivities = sharedConverters.toStringList(declaredActivitiesJson),
+    declaredServices = sharedConverters.toStringList(declaredServicesJson),
+    declaredReceivers = sharedConverters.toStringList(declaredReceiversJson),
+    declaredProviders = sharedConverters.toStringList(declaredProvidersJson)
 )
 
 fun VirtualAppInfo.toEntity(): VirtualAppEntity = VirtualAppEntity(
@@ -346,7 +379,11 @@ fun VirtualAppInfo.toEntity(): VirtualAppEntity = VirtualAppEntity(
     isRunning = isRunning,
     installedAt = installedAt,
     lastLaunchedAt = lastLaunchedAt,
-    lastCrashSummary = lastCrashSummary
+    lastCrashSummary = lastCrashSummary,
+    declaredActivitiesJson = sharedConverters.fromStringList(declaredActivities),
+    declaredServicesJson = sharedConverters.fromStringList(declaredServices),
+    declaredReceiversJson = sharedConverters.fromStringList(declaredReceivers),
+    declaredProvidersJson = sharedConverters.fromStringList(declaredProviders)
 )
 
 fun DiagnosticLogEntity.toDomain(): DiagnosticLogEntry = DiagnosticLogEntry(

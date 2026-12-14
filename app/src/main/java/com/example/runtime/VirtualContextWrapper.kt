@@ -1,41 +1,89 @@
 package com.example.runtime
 
+import android.Manifest
+import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.ServiceConnection
 import android.content.SharedPreferences
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import android.content.res.AssetManager
 import android.content.res.Configuration
 import android.content.res.Resources
+import android.database.DatabaseErrorHandler
+import android.database.sqlite.SQLiteDatabase
+import android.os.Handler
+import android.util.DisplayMetrics
+import com.example.core.data.DroidSpaceDatabase
+import com.example.core.model.VirtualAppInfo
 import com.example.core.model.VirtualDeviceProfile
+import com.example.hardware.bridge.VirtualHardwareBridgeService
+import com.example.hardware.bridge.VirtualHardwareClient
 import com.example.profilemanager.DeviceIdentityVirtualizer
+import com.example.security.PermissionSandboxManager
+import kotlinx.coroutines.runBlocking
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 
 /**
- * Isolated guest ContextWrapper that redirects every storage, database, cache, SharedPreferences,
- * and display Configuration lookup into the virtual device's sandbox directory.
+ * Complete isolated ContextWrapper for guest Android components.
+ *
+ * Isolates:
+ * - SharedPreferences -> <virtualDataDir>/shared_prefs/ (via VirtualSharedPreferences, zero host leakage)
+ * - SQLite databases -> <virtualDataDir>/databases/
+ * - Internal files, cache, codeCache, getDir, externalFiles -> <virtualDataDir> & <virtualCacheDir>
+ * - Permissions -> Mediated by PermissionSandboxManager (default-deny runtime permissions + host checks)
+ * - System services -> Mediated Camera/Sensor/Location/Audio gates + Hardware IPC Client
+ * - Component routing -> Guest Activities, Services, BroadcastReceivers, ContentProviders
  */
 class VirtualContextWrapper(
     base: Context,
-    private val virtualPackageName: String,
+    val profile: VirtualDeviceProfile,
+    val appInfoModel: VirtualAppInfo,
     private val virtualDataDir: File,
     private val virtualCacheDir: File,
-    private val profile: VirtualDeviceProfile,
     private val guestClassLoader: ClassLoader,
     private val guestResources: Resources?,
-    private val guestAssets: AssetManager?
+    private val guestAssets: AssetManager?,
+    private val guestApplicationInfo: ApplicationInfo? = null
 ) : ContextWrapper(base) {
 
-    private val virtualFilesDir = File(virtualDataDir, "files").apply { mkdirs() }
-    private val virtualPrefsDir = File(virtualDataDir, "shared_prefs").apply { mkdirs() }
-    private val virtualDbDir = File(virtualDataDir, "databases").apply { mkdirs() }
-    private val virtualExtFilesDir = File(virtualDataDir, "external_files").apply { mkdirs() }
+    private val virtualFilesDir = safeSubdir(virtualDataDir, "files")
+    private val virtualPrefsDir = safeSubdir(virtualDataDir, "shared_prefs")
+    private val virtualDbDir = safeSubdir(virtualDataDir, "databases")
+    private val virtualExtFilesDir = safeSubdir(virtualDataDir, "external_files")
+    private val virtualCodeCacheDir = safeSubdir(virtualCacheDir, "code_cache")
+
+    private val permissionManager = PermissionSandboxManager(base.applicationContext)
+    private val hardwareClient = VirtualHardwareClient(base.applicationContext)
 
     private val virtualConfig: Configuration =
         DeviceIdentityVirtualizer.createVirtualConfiguration(base.resources.configuration, profile)
 
-    override fun getPackageName(): String = virtualPackageName
+    init {
+        guestResources?.let { res ->
+            @Suppress("DEPRECATION")
+            val metrics = DisplayMetrics().apply {
+                setTo(res.displayMetrics)
+                DeviceIdentityVirtualizer.applyVirtualDisplayMetrics(this, profile)
+            }
+            @Suppress("DEPRECATION")
+            runCatching { res.updateConfiguration(virtualConfig, metrics) }
+        }
+    }
+
+    override fun getPackageName(): String = appInfoModel.packageName
+
+    override fun getOpPackageName(): String = baseContext.packageName
+
+    override fun getApplicationInfo(): ApplicationInfo = guestApplicationInfo ?: super.getApplicationInfo()
+
+    override fun getApplicationContext(): Context = this
 
     override fun getDataDir(): File = virtualDataDir
 
@@ -43,29 +91,66 @@ class VirtualContextWrapper(
 
     override fun getCacheDir(): File = virtualCacheDir.apply { mkdirs() }
 
-    override fun getCodeCacheDir(): File = File(virtualCacheDir, "code_cache").apply { mkdirs() }
+    override fun getCodeCacheDir(): File = virtualCodeCacheDir
 
     override fun getExternalFilesDir(type: String?): File =
-        if (type == null) virtualExtFilesDir else File(virtualExtFilesDir, type).apply { mkdirs() }
+        if (type == null) virtualExtFilesDir else safeSubdir(virtualExtFilesDir, type)
 
     override fun getDir(name: String?, mode: Int): File =
-        File(virtualDataDir, "app_${name ?: "default"}").apply { mkdirs() }
+        safeSubdir(virtualDataDir, "app_${sanitizeName(name ?: "default")}")
 
     override fun getDatabasePath(name: String?): File =
-        File(virtualDbDir, name ?: "virtual.db")
+        resolveSafeFile(virtualDbDir, sanitizeName(name ?: "virtual.db"))
+
+    override fun databaseList(): Array<String> =
+        virtualDbDir.list()?.toList()?.toTypedArray() ?: emptyArray()
+
+    override fun openOrCreateDatabase(
+        name: String?,
+        mode: Int,
+        factory: SQLiteDatabase.CursorFactory?
+    ): SQLiteDatabase = openOrCreateDatabase(name, mode, factory, null)
+
+    override fun openOrCreateDatabase(
+        name: String?,
+        mode: Int,
+        factory: SQLiteDatabase.CursorFactory?,
+        errorHandler: DatabaseErrorHandler?
+    ): SQLiteDatabase {
+        val dbFile = getDatabasePath(name)
+        dbFile.parentFile?.mkdirs()
+        return SQLiteDatabase.openOrCreateDatabase(dbFile, factory)
+    }
+
+    override fun deleteDatabase(name: String?): Boolean {
+        val dbFile = getDatabasePath(name)
+        return SQLiteDatabase.deleteDatabase(dbFile)
+    }
 
     override fun openFileOutput(name: String, mode: Int): FileOutputStream {
-        val target = File(virtualFilesDir, name)
+        enforceQuota()
+        val target = resolveSafeFile(virtualFilesDir, sanitizeName(name))
         return FileOutputStream(target, (mode and MODE_APPEND) != 0)
     }
 
-    override fun openFileInput(name: String): FileInputStream =
-        FileInputStream(File(virtualFilesDir, name))
-
-    override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences {
-        val scopedName = "ds_${virtualPackageName}_${name ?: "default"}"
-        return super.getSharedPreferences(scopedName, mode)
+    override fun openFileInput(name: String): FileInputStream {
+        val target = resolveSafeFile(virtualFilesDir, sanitizeName(name))
+        return FileInputStream(target)
     }
+
+    override fun deleteFile(name: String?): Boolean {
+        if (name.isNullOrBlank()) return false
+        return resolveSafeFile(virtualFilesDir, sanitizeName(name)).delete()
+    }
+
+    override fun fileList(): Array<String> =
+        virtualFilesDir.list()?.toList()?.toTypedArray() ?: emptyArray()
+
+    override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences =
+        VirtualSharedPreferences.get(virtualPrefsDir, name ?: "default")
+
+    override fun deleteSharedPreferences(name: String?): Boolean =
+        VirtualSharedPreferences.delete(virtualPrefsDir, name ?: "default")
 
     override fun getClassLoader(): ClassLoader = guestClassLoader
 
@@ -78,5 +163,148 @@ class VirtualContextWrapper(
         return super.createConfigurationContext(merged)
     }
 
+    override fun checkSelfPermission(permission: String): Int {
+        val db = DroidSpaceDatabase.getInstance(baseContext.applicationContext)
+        val granted = runBlocking {
+            permissionManager.isEffectivelyGranted(
+                dao = db.virtualPermissionDao(),
+                deviceId = profile.id,
+                packageName = appInfoModel.packageName,
+                permission = permission
+            )
+        }
+        return if (granted) PackageManager.PERMISSION_GRANTED else PackageManager.PERMISSION_DENIED
+    }
+
+    override fun checkPermission(permission: String, pid: Int, uid: Int): Int =
+        checkSelfPermission(permission)
+
+    override fun getSystemService(name: String): Any? {
+        when (name) {
+            CAMERA_SERVICE -> {
+                if (!profile.hardwareBridge.cameraEnabled) {
+                    throw SecurityException("Droid Space: Camera bridge disabled for ${profile.name}")
+                }
+                if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                    throw SecurityException("Droid Space: CAMERA permission denied for ${appInfoModel.packageName}")
+                }
+            }
+            SENSOR_SERVICE -> {
+                if (!profile.hardwareBridge.sensorsEnabled) {
+                    return null
+                }
+            }
+            LOCATION_SERVICE -> {
+                if (!profile.hardwareBridge.locationEnabled ||
+                    (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED &&
+                        checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED)
+                ) {
+                    throw SecurityException("Droid Space: Location bridge denied for ${appInfoModel.packageName}")
+                }
+            }
+        }
+        return super.getSystemService(name)
+    }
+
+    override fun startActivity(intent: Intent?) {
+        if (intent == null) return
+        val routed = VirtualRuntimeRegistry.rewriteGuestActivityIntent(this, intent)
+        super.startActivity(routed)
+    }
+
+    override fun startService(service: Intent?): ComponentName? {
+        val target = service?.component?.className
+        if (!target.isNullOrBlank() && target in appInfoModel.declaredServices) {
+            return VirtualServiceManager.startVirtualService(this, target, service)
+        }
+        return super.startService(service)
+    }
+
+    override fun stopService(name: Intent?): Boolean {
+        val target = name?.component?.className
+        if (!target.isNullOrBlank() && target in appInfoModel.declaredServices) {
+            return VirtualServiceManager.stopVirtualService(target)
+        }
+        return super.stopService(name)
+    }
+
+    override fun bindService(service: Intent, conn: ServiceConnection, flags: Int): Boolean {
+        val target = service.component?.className
+        if (!target.isNullOrBlank() && target in appInfoModel.declaredServices) {
+            return VirtualServiceManager.bindVirtualService(this, target, service, conn)
+        }
+        return super.bindService(service, conn, flags)
+    }
+
+    override fun sendBroadcast(intent: Intent?) {
+        if (intent == null) return
+        val handled = VirtualBroadcastRouter.dispatch(
+            senderContext = this,
+            intent = intent,
+            manifestReceivers = appInfoModel.declaredReceivers,
+            classLoader = guestClassLoader
+        )
+        if (handled == 0 && intent.component == null) {
+            runCatching { super.sendBroadcast(intent) }
+        }
+    }
+
+    override fun registerReceiver(receiver: BroadcastReceiver?, filter: IntentFilter?): Intent? {
+        if (receiver != null && filter != null) {
+            VirtualBroadcastRouter.register(this, receiver, filter)
+        }
+        return null
+    }
+
+    override fun registerReceiver(receiver: BroadcastReceiver?, filter: IntentFilter?, flags: Int): Intent? =
+        registerReceiver(receiver, filter)
+
+    override fun registerReceiver(
+        receiver: BroadcastReceiver?,
+        filter: IntentFilter?,
+        broadcastPermission: String?,
+        scheduler: Handler?
+    ): Intent? = registerReceiver(receiver, filter)
+
+    override fun unregisterReceiver(receiver: BroadcastReceiver?) {
+        if (receiver != null) VirtualBroadcastRouter.unregister(receiver)
+    }
+
+    fun queryHardwareBridge(requestType: String) =
+        hardwareClient.querySync(profile.id, appInfoModel.packageName, requestType)
+
+    fun queryVirtualCameraBridge() = queryHardwareBridge(VirtualHardwareBridgeService.REQ_CAMERA_INFO)
+
+    fun queryVirtualSensorsBridge() = queryHardwareBridge(VirtualHardwareBridgeService.REQ_SENSOR_INFO)
+
+    fun queryVirtualLocationBridge() = queryHardwareBridge(VirtualHardwareBridgeService.REQ_LOCATION_INFO)
+
     fun virtualDisplayConfiguration(): Configuration = virtualConfig
+
+    fun getVirtualProfileSummary(): Map<String, String> =
+        DeviceIdentityVirtualizer.buildPropertiesMap(profile)
+
+    private fun enforceQuota() {
+        val quotaBytes = profile.storageQuotaMb.toLong() * 1024L * 1024L
+        val used = virtualDataDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        if (used >= quotaBytes) {
+            throw java.io.IOException("Droid Space storage quota exceeded (${profile.storageQuotaMb} MB) for ${profile.name}")
+        }
+    }
+
+    private fun safeSubdir(parent: File, child: String): File =
+        resolveSafeFile(parent, child).apply { mkdirs() }
+
+    private fun resolveSafeFile(parent: File, relativeName: String): File {
+        parent.mkdirs()
+        val canonicalParent = parent.canonicalFile
+        val candidate = File(canonicalParent, relativeName).canonicalFile
+        require(candidate.path == canonicalParent.path || candidate.path.startsWith(canonicalParent.path + File.separator)) {
+            "Blocked path traversal outside virtual app sandbox: $relativeName"
+        }
+        return candidate
+    }
+
+    private fun sanitizeName(raw: String): String =
+        raw.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "item" }
 }

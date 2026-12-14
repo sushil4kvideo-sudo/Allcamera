@@ -78,6 +78,7 @@ fun DroidSpaceApp(viewModel: DroidSpaceViewModel = viewModel()) {
     val micLevelDb by viewModel.micLevelDb.collectAsStateWithLifecycle()
     val isMicMonitoring by viewModel.isMicMonitoring.collectAsStateWithLifecycle()
     val diagnosticLogs by viewModel.diagnosticLogs.collectAsStateWithLifecycle()
+    val verificationChecks by viewModel.verificationChecks.collectAsStateWithLifecycle()
 
     val selectedDevice = devices.firstOrNull { it.id == selectedDeviceId } ?: devices.firstOrNull()
     val appsForSelectedDevice = apps.filter { it.deviceId == selectedDevice?.id }
@@ -238,8 +239,10 @@ fun DroidSpaceApp(viewModel: DroidSpaceViewModel = viewModel()) {
                                     devices = devices,
                                     selectedDevice = selectedDevice,
                                     pendingInspection = pendingInspection,
+                                    hasSampleGuestApk = viewModel.hasSampleGuestApk,
                                     onSelectDevice = viewModel::selectDevice,
                                     onPickApkUri = viewModel::inspectApkUri,
+                                    onLoadSampleGuestApk = viewModel::inspectSampleGuestApk,
                                     onInstallApk = viewModel::installInspectedApk,
                                     onClearPending = viewModel::clearPendingApk,
                                     onBack = { navController.popBackStack() }
@@ -312,6 +315,7 @@ fun DroidSpaceApp(viewModel: DroidSpaceViewModel = viewModel()) {
                                     onRunMicTest = viewModel::runMicTest,
                                     onRunSpeakerTest = viewModel::runSpeakerToneTest,
                                     onLogHardwareEvent = viewModel::logDiagnostic,
+                                    onRecordVerification = viewModel::recordVerification,
                                     onRefreshPermissions = viewModel::refreshHostAndPermissions,
                                     onNavigateDiagnostics = { navController.navigate(Routes.DIAGNOSTICS) }
                                 )
@@ -319,8 +323,8 @@ fun DroidSpaceApp(viewModel: DroidSpaceViewModel = viewModel()) {
 
                             composable(Routes.DIAGNOSTICS) {
                                 DiagnosticsScreen(
-                                    samsungMatrix = viewModel.buildSamsungCameraMatrix(),
-                                    platformMatrix = viewModel.buildPlatformCompatibilityMatrix(),
+                                    samsungMatrix = viewModel.buildSamsungCameraMatrix(verificationChecks),
+                                    platformMatrix = viewModel.buildPlatformCompatibilityMatrix(verificationChecks),
                                     logs = diagnosticLogs,
                                     onClearLogs = viewModel::clearLogs,
                                     onBack = { navController.popBackStack() }

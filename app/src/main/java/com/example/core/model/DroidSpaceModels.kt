@@ -87,7 +87,11 @@ data class VirtualAppInfo(
     val isRunning: Boolean = false,
     val installedAt: Long = System.currentTimeMillis(),
     val lastLaunchedAt: Long? = null,
-    val lastCrashSummary: String? = null
+    val lastCrashSummary: String? = null,
+    val declaredActivities: List<String> = emptyList(),
+    val declaredServices: List<String> = emptyList(),
+    val declaredReceivers: List<String> = emptyList(),
+    val declaredProviders: List<String> = emptyList()
 )
 
 data class ApkInspectionReport(
@@ -112,7 +116,12 @@ data class ApkInspectionReport(
     val otherOemMarkers: List<String>,
     val verdict: ApkCompatibilityVerdict,
     val verdictReason: String,
-    val isSamsungCameraPackage: Boolean
+    val isSamsungCameraPackage: Boolean,
+    val services: List<String> = emptyList(),
+    val receivers: List<String> = emptyList(),
+    val providers: List<String> = emptyList(),
+    val activities: List<String> = emptyList(),
+    val splitCount: Int = 0
 )
 
 data class VirtualStorageUsage(
@@ -179,4 +188,17 @@ data class BackupManifest(
     val hostAndroidRelease: String,
     val profile: VirtualDeviceProfile,
     val appCount: Int
+)
+
+data class VerificationTelemetry(
+    val guestAppLaunched: Boolean = false,
+    val guestExecutionMode: String? = null,
+    val guestActivityLifecycleVerified: Boolean = false,
+    val cameraPreviewVerified: Boolean = false,
+    val cameraPhotoVerified: Boolean = false,
+    val cameraVideoVerified: Boolean = false,
+    val micCaptureVerified: Boolean = false,
+    val speakerOutputVerified: Boolean = false,
+    val storageIsolationVerified: Boolean = false,
+    val lastVerifiedDetail: String? = null
 )

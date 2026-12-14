@@ -11,12 +11,15 @@ import com.example.core.model.VirtualDeviceProfile
 import com.example.core.model.VirtualStorageUsage
 import com.example.packagemanager.ApkParser
 import com.example.profilemanager.DeviceProfilePresets
+import com.example.security.PermissionSandboxManager
 import com.example.storage.VirtualStorageManager
 import com.example.virtualization.SandboxVirtualEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileOutputStream
 import java.util.UUID
 
 class DroidSpaceRepository(private val context: Context) {
@@ -26,6 +29,8 @@ class DroidSpaceRepository(private val context: Context) {
     private val appDao = db.virtualAppDao()
     private val permissionDao = db.virtualPermissionDao()
     private val logDao = db.diagnosticLogDao()
+    private val verificationDao = db.verificationCheckDao()
+    private val permissionSandbox = PermissionSandboxManager(context)
 
     val storageManager = VirtualStorageManager(context)
     val apkParser = ApkParser(context)
@@ -36,9 +41,23 @@ class DroidSpaceRepository(private val context: Context) {
     val devicesFlow: Flow<List<VirtualDeviceProfile>> = deviceDao.observeDevices().mapDevices()
     val appsFlow: Flow<List<VirtualAppInfo>> = appDao.observeAllApps().mapApps()
     val diagnosticLogsFlow: Flow<List<DiagnosticLogEntry>> = logDao.observeLogs().mapLogs()
+    val verificationChecksFlow: Flow<Map<String, VerificationCheckEntity>> =
+        verificationDao.observeChecks().map { list -> list.associateBy { it.key } }
 
     fun observePermissions(deviceId: String): Flow<List<VirtualPermissionEntity>> =
         permissionDao.observePermissionsForDevice(deviceId)
+
+    suspend fun recordVerification(key: String, status: CompatibilityStatus, detail: String) =
+        withContext(Dispatchers.IO) {
+            verificationDao.upsertCheck(
+                VerificationCheckEntity(
+                    key = key,
+                    status = status.name,
+                    detail = detail,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+        }
 
     suspend fun ensureSeedDevices() = withContext(Dispatchers.IO) {
         if (deviceDao.getDevicesOnce().isEmpty()) {
@@ -106,6 +125,9 @@ class DroidSpaceRepository(private val context: Context) {
                     isRunning = false
                 ).toEntity()
             )
+            permissionDao.getPermissionsForApp(source.id, app.packageName).forEach { perm ->
+                permissionDao.upsertPermission(perm.copy(deviceId = cloned.id))
+            }
         }
         addDiagnosticLog(
             deviceId = cloned.id,
@@ -128,6 +150,21 @@ class DroidSpaceRepository(private val context: Context) {
         runCatching { apkParser.inspectUri(uri) }
     }
 
+    fun hasBundledSampleGuestApk(): Boolean = runCatching {
+        context.assets.open("sample_guest.apk").use { true }
+    }.getOrDefault(false)
+
+    suspend fun inspectBundledSampleGuestApk(): Result<Pair<Uri, ApkInspectionReport>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val staged = File(context.cacheDir, "sample_guest_staged.apk")
+            context.assets.open("sample_guest.apk").use { input ->
+                FileOutputStream(staged).use { output -> input.copyTo(output) }
+            }
+            val uri = Uri.fromFile(staged)
+            uri to apkParser.inspectUri(uri)
+        }
+    }
+
     suspend fun installApkToDevice(
         profile: VirtualDeviceProfile,
         sourceUri: Uri,
@@ -139,15 +176,21 @@ class DroidSpaceRepository(private val context: Context) {
             val installed = virtualEngine.installApk(profile, sourceUri, inspection, existingCount)
             appDao.upsertApp(installed.toEntity())
             installed.requestedPermissions.forEach { perm ->
+                val defaultGrant = permissionSandbox.defaultGrantStateForInstall(perm)
                 permissionDao.upsertPermission(
                     VirtualPermissionEntity(
                         deviceId = profile.id,
                         packageName = installed.packageName,
                         permissionName = perm,
-                        grantedInSandbox = !perm.contains("LOCATION") && !perm.contains("CAMERA")
+                        grantedInSandbox = defaultGrant
                     )
                 )
             }
+            recordVerification(
+                key = if (inspection.isSamsungCameraPackage) "samsung_camera_import" else "apk_import_parse",
+                status = CompatibilityStatus.WORKING,
+                detail = "Parsed ${installed.packageName} (${installed.declaredActivities.size} activities, launcher=${installed.launchActivity})"
+            )
             addDiagnosticLog(
                 deviceId = profile.id,
                 category = if (inspection.isSamsungCameraPackage) "Samsung Camera" else "PackageManager",
@@ -173,7 +216,7 @@ class DroidSpaceRepository(private val context: Context) {
             deviceId = profile.id,
             category = "Runtime",
             title = "Launched ${app.appName} in :sandbox",
-            detail = "Profile=${profile.manufacturer} ${profile.model} (API ${profile.apiLevel})",
+            detail = "Profile=${profile.manufacturer} ${profile.model} (Target API ${profile.apiLevel}, Launcher=${app.launchActivity})",
             status = CompatibilityStatus.WORKING
         )
     }
@@ -207,6 +250,7 @@ class DroidSpaceRepository(private val context: Context) {
     }
 
     suspend fun stopVirtualApp(app: VirtualAppInfo) = withContext(Dispatchers.IO) {
+        virtualEngine.stopApp(app)
         appDao.updateRunState(app.id, false, System.currentTimeMillis(), readCrashLogIfPresent(app))
     }
 
@@ -218,9 +262,11 @@ class DroidSpaceRepository(private val context: Context) {
 
     suspend fun toggleSandboxPermission(deviceId: String, packageName: String, permissionName: String, granted: Boolean) =
         withContext(Dispatchers.IO) {
-            permissionDao.upsertPermission(
-                VirtualPermissionEntity(deviceId, packageName, permissionName, granted)
-            )
+            if (granted) {
+                permissionSandbox.grantInSandbox(permissionDao, deviceId, packageName, permissionName)
+            } else {
+                permissionSandbox.revokeInSandbox(permissionDao, deviceId, packageName, permissionName)
+            }
         }
 
     suspend fun computeStorageUsage(profiles: List<VirtualDeviceProfile>): Map<String, VirtualStorageUsage> =

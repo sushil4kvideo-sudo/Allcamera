@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">DroidSpace Guest Sample</string>
+    <string name="guest_subtitle">No-Root Sandbox Verification App</string>
+</resources>

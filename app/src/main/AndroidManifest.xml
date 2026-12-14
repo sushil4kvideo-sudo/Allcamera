@@ -56,6 +56,35 @@
             android:exported="false"
             android:process=":sandbox"
             android:theme="@style/Theme.MyApplication" />
+        <activity
+            android:name=".runtime.StubActivitySingleTop"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:process=":sandbox"
+            android:theme="@style/Theme.MyApplication" />
+        <activity
+            android:name=".runtime.StubActivitySingleTask"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:process=":sandbox"
+            android:theme="@style/Theme.MyApplication" />
+
+        <!-- Pre-declared Stub Service & Provider Proxy inside :sandbox -->
+        <service
+            android:name=".runtime.StubServiceP0"
+            android:exported="false"
+            android:process=":sandbox" />
+
+        <provider
+            android:name=".runtime.DroidSpaceProviderProxy"
+            android:authorities="${applicationId}.vprovider"
+            android:exported="false"
+            android:process=":sandbox" />
+
+        <!-- Host-process Binder IPC service mediating guest access to Camera2, Sensors, Location, and Audio -->
+        <service
+            android:name=".hardware.bridge.VirtualHardwareBridgeService"
+            android:exported="false" />
 
     </application>
 

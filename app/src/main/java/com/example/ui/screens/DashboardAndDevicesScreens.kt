@@ -171,7 +171,7 @@ fun DashboardScreen(
                     ) {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             StatusPill(
-                                text = "NO-ROOT SANDBOX ENGINE • $runningCount ACTIVE",
+                                text = "NO-ROOT COMPATIBILITY CONTAINER • $runningCount ACTIVE",
                                 containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.9f),
                                 contentColor = MaterialTheme.colorScheme.primary
                             )

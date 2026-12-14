@@ -13,7 +13,7 @@ android {
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
   defaultConfig {
-    applicationId = "com.aistudio.droidspace.v7k4m2"
+    applicationId = "com.droidspace.platform"
     minSdk = 24
     targetSdk = 36
     versionCode = 1

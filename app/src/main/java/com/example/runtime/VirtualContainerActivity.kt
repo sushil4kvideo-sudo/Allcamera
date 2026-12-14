@@ -1,24 +1,17 @@
 package com.example.runtime
 
-import android.app.Activity
-import android.app.Application
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
-import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
@@ -38,90 +31,74 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
+import com.example.core.model.ApkCompatibilityVerdict
+import com.example.core.model.CompatibilityStatus
 import com.example.core.model.DevicePresetVendor
+import com.example.core.model.VirtualAppInfo
 import com.example.core.model.VirtualDeviceProfile
 import com.example.profilemanager.DeviceIdentityVirtualizer
 import com.example.ui.theme.DroidSpaceTheme
-import dalvik.system.DexClassLoader
+import com.squareup.moshi.Moshi
+import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import java.io.File
 
 /**
- * Runs in `:sandbox` process! Executes imported APKs via DexClassLoader + VirtualContextWrapper
- * with isolated crash containment and real-time runtime telemetry.
+ * Trampoline & Crash-Recovery Console in `:sandbox`.
+ *
+ * - For real guest APKs: loads the package into VirtualRuntimeRegistry, initializes guest Application,
+ *   installs VirtualInstrumentation, and launches StubActivityP0 so the guest APK's REAL Android UI
+ *   and Activity stack execute directly! Never pretends launch succeeded if an exception occurs.
+ * - For the built-in Sandbox Diagnostic Probe (or crash inspection): displays the probe / crash trace.
  */
 class VirtualContainerActivity : ComponentActivity() {
 
-    private val traceLines = mutableStateListOf<String>()
-    private var virtualContext: VirtualContextWrapper? = null
-    private var guestViewInstance: android.view.View? = null
-    private var executionError by mutableStateOf<String?>(null)
-    private var executionSucceeded by mutableStateOf(false)
+    private val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
+    private val profileAdapter = moshi.adapter(VirtualDeviceProfile::class.java)
+    private val appAdapter = moshi.adapter(VirtualAppInfo::class.java)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        val deviceId = intent.getStringExtra(EXTRA_DEVICE_ID) ?: "sandbox"
-        val deviceName = intent.getStringExtra(EXTRA_DEVICE_NAME) ?: "Virtual Device"
-        val manufacturer = intent.getStringExtra(EXTRA_MANUFACTURER) ?: Build.MANUFACTURER
-        val brand = intent.getStringExtra(EXTRA_BRAND) ?: Build.BRAND
-        val model = intent.getStringExtra(EXTRA_MODEL) ?: Build.MODEL
-        val codename = intent.getStringExtra(EXTRA_CODENAME) ?: Build.DEVICE
-        val fingerprint = intent.getStringExtra(EXTRA_FINGERPRINT) ?: Build.FINGERPRINT
-        val androidVersion = intent.getStringExtra(EXTRA_ANDROID_VERSION) ?: Build.VERSION.RELEASE
-        val apiLevel = intent.getIntExtra(EXTRA_API_LEVEL, Build.VERSION.SDK_INT)
-        val screenW = intent.getIntExtra(EXTRA_SCREEN_W, 1080)
-        val screenH = intent.getIntExtra(EXTRA_SCREEN_H, 2400)
-        val dpi = intent.getIntExtra(EXTRA_DENSITY_DPI, 420)
-
+        val crashOnlyMsg = intent.getStringExtra(EXTRA_CRASH_ONLY_MESSAGE)
+        val appName = intent.getStringExtra(EXTRA_APP_NAME) ?: "Virtual App"
         val packageName = intent.getStringExtra(EXTRA_PACKAGE_NAME) ?: "com.droidspace.probe"
-        val appName = intent.getStringExtra(EXTRA_APP_NAME) ?: "Virtual Probe"
-        val apkPath = intent.getStringExtra(EXTRA_APK_PATH).orEmpty()
-        val nativeLibDir = intent.getStringExtra(EXTRA_NATIVE_LIB_DIR).orEmpty()
-        val dataDirPath = intent.getStringExtra(EXTRA_DATA_DIR).orEmpty()
-        val cacheDirPath = intent.getStringExtra(EXTRA_CACHE_DIR).orEmpty()
-        val launchActivityClass = intent.getStringExtra(EXTRA_LAUNCH_ACTIVITY)
-        val applicationClass = intent.getStringExtra(EXTRA_APP_CLASS)
 
-        val profile = VirtualDeviceProfile(
-            id = deviceId,
-            name = deviceName,
-            vendor = DevicePresetVendor.CUSTOM,
-            manufacturer = manufacturer,
-            brand = brand,
-            model = model,
-            deviceCodename = codename,
-            buildFingerprint = fingerprint,
-            androidVersion = androidVersion,
-            apiLevel = apiLevel,
-            screenWidthPx = screenW,
-            screenHeightPx = screenH,
-            densityDpi = dpi,
-            ramAllocationMb = 4096,
-            storageQuotaMb = 8192,
-            storageFolderName = deviceId
-        )
+        if (!crashOnlyMsg.isNullOrBlank()) {
+            showDiagnosticOrCrashScreen(
+                appName = appName,
+                packageName = packageName,
+                profile = null,
+                isProbe = false,
+                errorText = crashOnlyMsg,
+                traces = listOf("[Crash Recovery] Guest execution failed cleanly inside :sandbox compatibility container.")
+            )
+            return
+        }
 
-        val dataDir = if (dataDirPath.isNotBlank()) File(dataDirPath) else File(filesDir, "sandbox_data")
-        val cacheDir = if (cacheDirPath.isNotBlank()) File(cacheDirPath) else File(cacheDir, "sandbox_cache")
+        val profile = intent.getStringExtra(EXTRA_PROFILE_JSON)?.let {
+            runCatching { profileAdapter.fromJson(it) }.getOrNull()
+        } ?: buildFallbackProfileFromExtras()
+
+        val appInfo = intent.getStringExtra(EXTRA_APP_JSON)?.let {
+            runCatching { appAdapter.fromJson(it) }.getOrNull()
+        }
+
+        val apkPath = appInfo?.apkPath ?: intent.getStringExtra(EXTRA_APK_PATH).orEmpty()
+        val dataDir = File(appInfo?.dataDir ?: intent.getStringExtra(EXTRA_DATA_DIR).orEmpty().ifBlank { "${filesDir.absolutePath}/sandbox_data" })
+        val cacheDir = File(appInfo?.cacheDir ?: intent.getStringExtra(EXTRA_CACHE_DIR).orEmpty().ifBlank { "${cacheDir.absolutePath}/sandbox_cache" })
         dataDir.mkdirs()
         cacheDir.mkdirs()
 
-        // Install sandbox process uncaught exception handler for crash recovery
+        // Install uncaught exception handler in :sandbox for clean crash reporting
         val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             runCatching {
@@ -129,177 +106,165 @@ class VirtualContainerActivity : ComponentActivity() {
                     "Thread: ${thread.name}\n${throwable.stackTraceToString()}"
                 )
             }
-            executionError = "${throwable::class.java.simpleName}: ${throwable.message}"
+            VirtualRuntimeRegistry.recordVerification(
+                applicationContext,
+                "guest_activity_execution",
+                CompatibilityStatus.UNSUPPORTED,
+                "Uncaught crash: ${throwable::class.java.simpleName}: ${throwable.message}"
+            )
             previousHandler?.uncaughtException(thread, throwable)
         }
 
-        val identityResult = DeviceIdentityVirtualizer.applyInSandboxProcess(profile)
-        traceLines += "[Sandbox] Process initialized (PID=${android.os.Process.myPid()})"
-        traceLines += "[Identity] Applied: ${identityResult.appliedFields.joinToString()}"
-        if (identityResult.blockedFields.isNotEmpty()) {
-            traceLines += "[Identity] Protected/Blocked: ${identityResult.blockedFields.joinToString()}"
+        // Built-in Droid Space Probe (explicitly labeled as Probe, not an external APK)
+        if (apkPath.isBlank() || packageName == "com.droidspace.probe") {
+            val identity = DeviceIdentityVirtualizer.applyInSandboxProcess(profile)
+            val probeTraces = listOf(
+                "[Probe] Compatibility Container PID=${android.os.Process.myPid()} (same UID as host; process-isolated only)",
+                "[Identity] Virtualized profile: ${profile.manufacturer} ${profile.model} (Android ${profile.androidVersion} profile)",
+                "[Identity] Host OS SDK_INT remains ${Build.VERSION.SDK_INT} (truthful)",
+                "[Reflection] Build fields updated=${identity.reflectionSucceededCount}, ART-protected=${identity.reflectionBlockedCount}"
+            )
+            showDiagnosticOrCrashScreen(
+                appName = "Sandbox Diagnostic Probe",
+                packageName = "com.droidspace.probe",
+                profile = profile,
+                isProbe = true,
+                errorText = null,
+                traces = probeTraces
+            )
+            return
         }
 
-        executeGuestApk(
-            profile = profile,
+        // REAL GUEST APK LAUNCH PATH
+        val resolvedAppInfo = appInfo ?: VirtualAppInfo(
+            id = intent.getStringExtra(EXTRA_APP_ID) ?: packageName,
+            deviceId = profile.id,
             packageName = packageName,
+            appName = appName,
+            versionName = "1.0",
+            versionCode = 1L,
+            minSdk = 24,
+            targetSdk = 36,
+            launchActivity = intent.getStringExtra(EXTRA_LAUNCH_ACTIVITY),
+            applicationClassName = intent.getStringExtra(EXTRA_APP_CLASS),
             apkPath = apkPath,
-            nativeLibDir = nativeLibDir,
-            dataDir = dataDir,
-            cacheDir = cacheDir,
-            launchActivityClass = launchActivityClass,
-            applicationClass = applicationClass
+            nativeLibDir = intent.getStringExtra(EXTRA_NATIVE_LIB_DIR).orEmpty(),
+            dataDir = dataDir.absolutePath,
+            cacheDir = cacheDir.absolutePath,
+            supportedAbis = emptyList(),
+            dexCount = 1,
+            requestedPermissions = emptyList(),
+            missingFrameworkDeps = emptyList(),
+            compatibilityVerdict = ApkCompatibilityVerdict.COMPATIBLE,
+            compatibilityNotes = ""
         )
 
-        setContent {
-            DroidSpaceTheme(darkTheme = true) {
-                VirtualContainerScreen(
-                    appName = appName,
-                    packageName = packageName,
-                    profile = profile,
-                    traceLines = traceLines,
-                    executionSucceeded = executionSucceeded,
-                    executionError = executionError,
-                    guestView = guestViewInstance,
-                    onRunStorageProbe = {
-                        runCatching {
-                            val probeFile = File(virtualContext?.filesDir ?: dataDir, "sandbox_probe.txt")
-                            probeFile.writeText("Isolated write at ${System.currentTimeMillis()} for $packageName in ${profile.name}")
-                            traceLines += "[Storage Probe] Verified isolated write -> ${probeFile.absolutePath}"
-                        }.onFailure {
-                            traceLines += "[Storage Probe] Error: ${it.message}"
-                        }
-                    },
-                    onTerminate = {
-                        finish()
-                    }
-                )
-            }
-        }
-    }
-
-    private fun executeGuestApk(
-        profile: VirtualDeviceProfile,
-        packageName: String,
-        apkPath: String,
-        nativeLibDir: String,
-        dataDir: File,
-        cacheDir: File,
-        launchActivityClass: String?,
-        applicationClass: String?
-    ) {
-        val apkFile = File(apkPath)
-        if (!apkFile.exists()) {
-            traceLines += "[Probe] Running built-in sandbox verification harness (no external APK path)."
-            virtualContext = VirtualContextWrapper(
-                base = this,
-                virtualPackageName = packageName,
-                virtualDataDir = dataDir,
-                virtualCacheDir = cacheDir,
+        if (resolvedAppInfo.launchActivity.isNullOrBlank()) {
+            showDiagnosticOrCrashScreen(
+                appName = resolvedAppInfo.appName,
+                packageName = resolvedAppInfo.packageName,
                 profile = profile,
-                guestClassLoader = classLoader,
-                guestResources = resources,
-                guestAssets = assets
+                isProbe = false,
+                errorText = "No launchable MAIN/LAUNCHER Activity found in AndroidManifest.xml.",
+                traces = listOf("[Package] APK contains ${resolvedAppInfo.declaredActivities.size} activities but none matched MAIN/LAUNCHER.")
             )
-            executionSucceeded = true
             return
         }
 
         try {
-            // Ensure read-only before DexClassLoader on Android 14-16
-            apkFile.setReadOnly()
-            val optDir = File(cacheDir, "oat").apply { mkdirs() }
-            val dexLoader = DexClassLoader(
-                apkFile.absolutePath,
-                optDir.absolutePath,
-                nativeLibDir.takeIf { File(it).exists() },
-                classLoader
-            )
-            traceLines += "[DexClassLoader] Loaded APK DEX & native libs from ${apkFile.name}"
-
-            val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                packageManager.getPackageArchiveInfo(
-                    apkFile.absolutePath,
-                    PackageManager.PackageInfoFlags.of(0L)
-                )
-            } else {
-                @Suppress("DEPRECATION")
-                packageManager.getPackageArchiveInfo(apkFile.absolutePath, 0)
+            val runtime = VirtualRuntimeRegistry.loadPackage(this, profile, resolvedAppInfo)
+            val hookOk = VirtualInstrumentation.installIfNeeded(this)
+            val stubClass = VirtualRuntimeRegistry.nextStubClass()
+            val launchIntent = Intent(this, stubClass).apply {
+                putExtra(VirtualRuntimeRegistry.EXTRA_TARGET_ACTIVITY, resolvedAppInfo.launchActivity)
             }
-
-            val guestRes = runCatching {
-                pkgInfo?.applicationInfo?.let { appInfo ->
-                    appInfo.sourceDir = apkFile.absolutePath
-                    appInfo.publicSourceDir = apkFile.absolutePath
-                    packageManager.getResourcesForApplication(appInfo)
-                }
-            }.getOrNull()
-
-            val vCtx = VirtualContextWrapper(
-                base = this,
-                virtualPackageName = packageName,
-                virtualDataDir = dataDir,
-                virtualCacheDir = cacheDir,
-                profile = profile,
-                guestClassLoader = dexLoader,
-                guestResources = guestRes,
-                guestAssets = guestRes?.assets
-            )
-            virtualContext = vCtx
-            traceLines += "[VirtualContext] Redirected filesDir -> ${vCtx.filesDir.absolutePath}"
-            traceLines += "[VirtualResources] Guest resources loaded=${guestRes != null}"
-
-            if (!applicationClass.isNullOrBlank()) {
-                runCatching {
-                    val appClazz = dexLoader.loadClass(applicationClass)
-                    val appObj = appClazz.getDeclaredConstructor().newInstance()
-                    if (appObj is Application) {
-                        val attachMethod = android.content.ContextWrapper::class.java
-                            .getDeclaredMethod("attachBaseContext", android.content.Context::class.java)
-                        attachMethod.isAccessible = true
-                        attachMethod.invoke(appObj, vCtx)
-                        appObj.onCreate()
-                    }
-                    traceLines += "[GuestApplication] Initialized $applicationClass"
-                }.onFailure { err ->
-                    val rootCause = err.cause ?: err
-                    traceLines += "[GuestApplication] Failed: ${rootCause::class.java.simpleName}: ${rootCause.message}"
-                    executionError = "${rootCause::class.java.simpleName}: ${rootCause.message}"
-                }
-            }
-
-            if (!launchActivityClass.isNullOrBlank()) {
-                val activityClazz = dexLoader.loadClass(launchActivityClass)
-                traceLines += "[GuestClass] Resolved launch component: ${activityClazz.name}"
-                val instance = activityClazz.getDeclaredConstructor().newInstance()
-                if (instance is android.view.View) {
-                    guestViewInstance = instance
-                    traceLines += "[GuestView] Rendered guest View directly in container."
-                } else if (instance is Activity) {
-                    // Attach VirtualContextWrapper as base context for safe inspection
-                    val attachMethod = android.content.ContextWrapper::class.java
-                        .getDeclaredMethod("attachBaseContext", android.content.Context::class.java)
-                    attachMethod.isAccessible = true
-                    attachMethod.invoke(instance, vCtx)
-                    traceLines += "[GuestActivity] Instantiated Activity with VirtualContextWrapper (package=${instance.packageName})."
-                }
-            }
-
-            if (executionError == null) {
-                executionSucceeded = true
-            }
+            startActivity(launchIntent)
+            finish()
         } catch (t: Throwable) {
             val cause = t.cause ?: t
-            val msg = "${cause::class.java.simpleName}: ${cause.message}"
-            traceLines += "[Runtime Failure] $msg"
-            executionError = msg
+            val crashMsg = "${cause::class.java.simpleName}: ${cause.message}"
             runCatching {
                 File(dataDir, "last_crash.txt").writeText(cause.stackTraceToString())
+            }
+            VirtualRuntimeRegistry.recordVerification(
+                applicationContext,
+                "guest_activity_execution",
+                CompatibilityStatus.UNSUPPORTED,
+                "Launch failed for ${resolvedAppInfo.packageName}: $crashMsg"
+            )
+            showDiagnosticOrCrashScreen(
+                appName = resolvedAppInfo.appName,
+                packageName = resolvedAppInfo.packageName,
+                profile = profile,
+                isProbe = false,
+                errorText = "$crashMsg\n\n${cause.stackTraceToString().take(1200)}",
+                traces = listOf(
+                    "[Failed] Package=${resolvedAppInfo.packageName}",
+                    "[Missing/Blocked] $crashMsg"
+                )
+            )
+        }
+    }
+
+    private fun buildFallbackProfileFromExtras(): VirtualDeviceProfile = VirtualDeviceProfile(
+        id = intent.getStringExtra(EXTRA_DEVICE_ID) ?: "sandbox",
+        name = intent.getStringExtra(EXTRA_DEVICE_NAME) ?: "Virtual Device",
+        vendor = DevicePresetVendor.CUSTOM,
+        manufacturer = intent.getStringExtra(EXTRA_MANUFACTURER) ?: Build.MANUFACTURER,
+        brand = intent.getStringExtra(EXTRA_BRAND) ?: Build.BRAND,
+        model = intent.getStringExtra(EXTRA_MODEL) ?: Build.MODEL,
+        deviceCodename = intent.getStringExtra(EXTRA_CODENAME) ?: Build.DEVICE,
+        buildFingerprint = intent.getStringExtra(EXTRA_FINGERPRINT) ?: Build.FINGERPRINT,
+        androidVersion = intent.getStringExtra(EXTRA_ANDROID_VERSION) ?: Build.VERSION.RELEASE,
+        apiLevel = intent.getIntExtra(EXTRA_API_LEVEL, Build.VERSION.SDK_INT),
+        screenWidthPx = intent.getIntExtra(EXTRA_SCREEN_W, 1080),
+        screenHeightPx = intent.getIntExtra(EXTRA_SCREEN_H, 2400),
+        densityDpi = intent.getIntExtra(EXTRA_DENSITY_DPI, 420),
+        ramAllocationMb = 4096,
+        storageQuotaMb = 8192,
+        storageFolderName = "sandbox"
+    )
+
+    private fun showDiagnosticOrCrashScreen(
+        appName: String,
+        packageName: String,
+        profile: VirtualDeviceProfile?,
+        isProbe: Boolean,
+        errorText: String?,
+        traces: List<String>
+    ) {
+        setContent {
+            val dynamicTrace = androidx.compose.runtime.remember {
+                mutableStateListOf<String>().apply { addAll(traces) }
+            }
+            DroidSpaceTheme(darkTheme = true) {
+                SandboxDiagnosticScreen(
+                    appName = appName,
+                    packageName = packageName,
+                    profile = profile,
+                    isProbe = isProbe,
+                    errorText = errorText,
+                    traceLines = dynamicTrace,
+                    onVerifyProbeIo = {
+                        if (profile != null) {
+                            val probeDir = File(filesDir, "DroidSpace/Devices/${profile.storageFolderName}/data/probe")
+                            probeDir.mkdirs()
+                            val prefs = VirtualSharedPreferences.get(File(probeDir, "shared_prefs"), "probe_prefs")
+                            val runs = prefs.getInt("probe_runs", 0) + 1
+                            prefs.edit().putInt("probe_runs", runs).putString("profile_model", profile.model).commit()
+                            dynamicTrace += "[VirtualSharedPreferences] Committed probe_runs=$runs in ${probeDir.absolutePath}/shared_prefs"
+                        }
+                    },
+                    onTerminate = { finish() }
+                )
             }
         }
     }
 
     companion object {
+        const val EXTRA_PROFILE_JSON = "extra_profile_json"
+        const val EXTRA_APP_JSON = "extra_app_json"
+        const val EXTRA_CRASH_ONLY_MESSAGE = "extra_crash_only_message"
         const val EXTRA_DEVICE_ID = "extra_device_id"
         const val EXTRA_DEVICE_NAME = "extra_device_name"
         const val EXTRA_MANUFACTURER = "extra_manufacturer"
@@ -324,19 +289,15 @@ class VirtualContainerActivity : ComponentActivity() {
     }
 }
 
-class StubActivityP0 : ComponentActivity()
-class StubActivityP1 : ComponentActivity()
-
 @Composable
-private fun VirtualContainerScreen(
+private fun SandboxDiagnosticScreen(
     appName: String,
     packageName: String,
-    profile: VirtualDeviceProfile,
+    profile: VirtualDeviceProfile?,
+    isProbe: Boolean,
+    errorText: String?,
     traceLines: List<String>,
-    executionSucceeded: Boolean,
-    executionError: String?,
-    guestView: android.view.View?,
-    onRunStorageProbe: () -> Unit,
+    onVerifyProbeIo: () -> Unit,
     onTerminate: () -> Unit
 ) {
     Scaffold(
@@ -360,105 +321,56 @@ private fun VirtualContainerScreen(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "SANDBOX CONTAINER",
+                        text = if (isProbe) "COMPATIBILITY PROBE" else "GUEST CRASH RECOVERY",
                         style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary
+                        color = if (errorText != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
                     )
-                    Text(
-                        text = appName,
-                        style = MaterialTheme.typography.headlineSmall,
-                        color = MaterialTheme.colorScheme.onBackground
-                    )
-                    Text(
-                        text = "$packageName • ${profile.name}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Text(appName, style = MaterialTheme.typography.headlineSmall)
+                    Text(packageName, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 Button(
                     onClick = onTerminate,
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                     modifier = Modifier.testTag("stop_sandbox_button")
                 ) {
-                    Icon(Icons.Default.Close, contentDescription = "Stop virtual app")
+                    Icon(Icons.Default.Close, contentDescription = "Close")
                     Spacer(Modifier.padding(horizontal = 4.dp))
-                    Text("Stop")
+                    Text("Close")
                 }
             }
 
             Card(
                 colors = CardDefaults.cardColors(
-                    containerColor = if (executionError != null) {
-                        MaterialTheme.colorScheme.errorContainer
-                    } else {
-                        MaterialTheme.colorScheme.secondaryContainer
-                    }
+                    containerColor = if (errorText != null) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.secondaryContainer
                 ),
                 shape = RoundedCornerShape(16.dp)
             ) {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
+                    modifier = Modifier.fillMaxWidth().padding(16.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Icon(
-                        imageVector = if (executionError != null) Icons.Default.ErrorOutline else Icons.Default.CheckCircle,
+                        imageVector = if (errorText != null) Icons.Default.ErrorOutline else Icons.Default.CheckCircle,
                         contentDescription = null,
-                        tint = if (executionError != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary
+                        tint = if (errorText != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary
                     )
-                    Column {
-                        Text(
-                            text = if (executionError != null) {
-                                "Guest Runtime Exception Contained"
-                            } else if (executionSucceeded) {
-                                "Virtual Runtime Active (No-Root Sandbox)"
-                            } else {
-                                "Initializing Guest Container"
-                            },
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = executionError
-                                ?: "Virtualized as ${profile.manufacturer} ${profile.model} (API ${profile.apiLevel}, ${profile.densityDpi}dpi) in isolated :sandbox process.",
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    }
-                }
-            }
-
-            if (guestView != null) {
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(260.dp),
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant
-                ) {
-                    AndroidView(
-                        factory = { ctx ->
-                            FrameLayout(ctx).apply { addView(guestView) }
-                        },
-                        modifier = Modifier.fillMaxSize()
+                    Text(
+                        text = errorText ?: "Sandbox Probe verified in :sandbox process (compatibility container; not a separate Linux UID VM).",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Medium
                     )
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
+            if (isProbe) {
                 OutlinedButton(
-                    onClick = onRunStorageProbe,
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("run_storage_probe_button")
+                    onClick = onVerifyProbeIo,
+                    modifier = Modifier.fillMaxWidth().testTag("run_storage_probe_button")
                 ) {
                     Icon(Icons.Default.PlayArrow, contentDescription = null)
                     Spacer(Modifier.padding(horizontal = 4.dp))
-                    Text("Verify Sandbox I/O")
+                    Text("Test Isolated VirtualSharedPreferences Write")
                 }
             }
 
@@ -466,27 +378,22 @@ private fun VirtualContainerScreen(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 shape = RoundedCornerShape(16.dp)
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
+                Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Icon(Icons.Default.Terminal, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                        Text("Runtime Trace & Identity Snapshot", style = MaterialTheme.typography.titleMedium)
+                        Text("Diagnostic Trace", style = MaterialTheme.typography.titleMedium)
                     }
-                    Text(
-                        text = "Sandbox Build.MODEL=${Build.MODEL} | Build.MANUFACTURER=${Build.MANUFACTURER}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary
-                    )
+                    if (profile != null) {
+                        DeviceIdentityVirtualizer.buildHonestPropertyReport(profile).forEach { entry ->
+                            Text(
+                                "${entry.key}: ${entry.virtualValue} (${entry.scope.label})",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
                     traceLines.forEach { line ->
-                        Text(
-                            text = line,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        Text(line, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                     }
                 }
             }

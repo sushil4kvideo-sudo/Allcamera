@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+
+    <application
+        android:name=".GuestSampleApplication"
+        android:allowBackup="false"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@android:style/Theme.DeviceDefault.DayNight">
+
+        <activity
+            android:name=".GuestMainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name=".GuestSettingsActivity"
+            android:exported="false" />
+
+        <service
+            android:name=".GuestSampleService"
+            android:exported="false" />
+
+        <receiver
+            android:name=".GuestSampleReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.droidspace.guestsample.ACTION_PING" />
+            </intent-filter>
+        </receiver>
+
+        <provider
+            android:name=".GuestSampleProvider"
+            android:authorities="com.droidspace.guestsample.provider"
+            android:exported="false" />
+
+    </application>
+
+</manifest>

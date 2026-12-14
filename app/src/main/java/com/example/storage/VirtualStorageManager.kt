@@ -11,7 +11,7 @@ import java.io.File
  * Manages isolated virtual device storage under:
  * <appFilesDir>/DroidSpace/Devices/<ProfileFolder>/{config,apps,data,cache,media}
  *
- * Ensures strict per-device directory separation with zero shared app data between virtual devices.
+ * Enforces canonical path validation (no path traversal) and per-device storage quotas.
  */
 class VirtualStorageManager(private val context: Context) {
 
@@ -38,17 +38,32 @@ class VirtualStorageManager(private val context: Context) {
 
     fun appInstallDir(folderName: String, packageName: String, instanceSlot: Int): File {
         val safePkg = sanitizeFolderName(packageName)
-        return File(appsDir(folderName), "${safePkg}_slot$instanceSlot")
+        return resolveSafeChild(appsDir(folderName), "${safePkg}_slot$instanceSlot")
     }
 
     fun appDataDir(folderName: String, packageName: String, instanceSlot: Int): File {
         val safePkg = sanitizeFolderName(packageName)
-        return File(dataDir(folderName), "${safePkg}_slot$instanceSlot")
+        return resolveSafeChild(dataDir(folderName), "${safePkg}_slot$instanceSlot")
     }
 
     fun appCacheDir(folderName: String, packageName: String, instanceSlot: Int): File {
         val safePkg = sanitizeFolderName(packageName)
-        return File(cacheDir(folderName), "${safePkg}_slot$instanceSlot")
+        return resolveSafeChild(cacheDir(folderName), "${safePkg}_slot$instanceSlot")
+    }
+
+    fun resolveSafeChild(parentDir: File, relativeChild: String): File {
+        parentDir.mkdirs()
+        val canonicalParent = parentDir.canonicalFile
+        val candidate = File(canonicalParent, relativeChild).canonicalFile
+        require(candidate.path == canonicalParent.path || candidate.path.startsWith(canonicalParent.path + File.separator)) {
+            "Blocked unsafe path outside sandbox: $relativeChild"
+        }
+        return candidate
+    }
+
+    fun isWithinQuota(profile: VirtualDeviceProfile, additionalBytes: Long = 0L): Boolean {
+        val usage = getUsage(profile)
+        return usage.totalBytes + additionalBytes <= usage.quotaBytes
     }
 
     fun ensureDeviceLayout(profile: VirtualDeviceProfile): File {
@@ -70,23 +85,25 @@ class VirtualStorageManager(private val context: Context) {
     fun writeProfileConfig(profile: VirtualDeviceProfile) {
         val cfgDir = configDir(profile.storageFolderName)
         if (!cfgDir.exists()) cfgDir.mkdirs()
-        val profileFile = File(cfgDir, "device_profile.json")
+        val profileFile = resolveSafeChild(cfgDir, "device_profile.json")
         profileFile.writeText(profileAdapter.toJson(profile))
 
-        val propsFile = File(cfgDir, "build.prop")
+        val propsFile = resolveSafeChild(cfgDir, "virtual_profile.properties")
         propsFile.writeText(
             buildString {
-                appendLine("# Droid Space Virtual Device Properties")
-                appendLine("ro.product.manufacturer=${profile.manufacturer}")
-                appendLine("ro.product.brand=${profile.brand}")
-                appendLine("ro.product.model=${profile.model}")
-                appendLine("ro.product.device=${profile.deviceCodename}")
-                appendLine("ro.build.fingerprint=${profile.buildFingerprint}")
-                appendLine("ro.build.version.release=${profile.androidVersion}")
-                appendLine("ro.build.version.sdk=${profile.apiLevel}")
-                appendLine("ro.sf.lcd_density=${profile.densityDpi}")
-                appendLine("persist.droidspace.ram_mb=${profile.ramAllocationMb}")
-                appendLine("persist.droidspace.quota_mb=${profile.storageQuotaMb}")
+                appendLine("# Droid Space Virtual Compatibility Profile")
+                appendLine("virtual.manufacturer=${profile.manufacturer}")
+                appendLine("virtual.brand=${profile.brand}")
+                appendLine("virtual.model=${profile.model}")
+                appendLine("virtual.device=${profile.deviceCodename}")
+                appendLine("virtual.fingerprint=${profile.buildFingerprint}")
+                appendLine("virtual.android.release=${profile.androidVersion}")
+                appendLine("virtual.android.api_profile=${profile.apiLevel}")
+                appendLine("virtual.display.width_px=${profile.screenWidthPx}")
+                appendLine("virtual.display.height_px=${profile.screenHeightPx}")
+                appendLine("virtual.display.density_dpi=${profile.densityDpi}")
+                appendLine("virtual.ram_quota_mb=${profile.ramAllocationMb}")
+                appendLine("virtual.storage_quota_mb=${profile.storageQuotaMb}")
             }
         )
     }

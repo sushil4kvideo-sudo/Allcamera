@@ -100,6 +100,7 @@ fun HardwareConfigScreen(
     onRunMicTest: () -> Unit,
     onRunSpeakerTest: () -> Unit,
     onLogHardwareEvent: (String, String, String, CompatibilityStatus) -> Unit,
+    onRecordVerification: (String, CompatibilityStatus, String) -> Unit = { _, _, _ -> },
     onRefreshPermissions: () -> Unit,
     onNavigateDiagnostics: () -> Unit
 ) {
@@ -257,11 +258,13 @@ fun HardwareConfigScreen(
                                             onReady = {
                                                 isPreviewRunning = true
                                                 cameraFeedback = "Streaming live Camera2 preview on lens #$id"
+                                                onRecordVerification("camera_preview", CompatibilityStatus.WORKING, "Live Camera2 preview stream active on lens #$id.")
                                                 onLogHardwareEvent("Camera2", "Preview Active (Lens #$id)", "Live SurfaceTexture stream running.", CompatibilityStatus.WORKING)
                                             },
                                             onError = { err ->
                                                 isPreviewRunning = false
                                                 cameraFeedback = err
+                                                onRecordVerification("camera_preview", CompatibilityStatus.UNSUPPORTED, err)
                                             }
                                         )
                                     }
@@ -278,10 +281,14 @@ fun HardwareConfigScreen(
                                 cameraBridge.capturePhoto(
                                     outputDir = outDir,
                                     onSaved = { file ->
-                                        cameraFeedback = "Captured photo -> ${file.name}"
+                                        cameraFeedback = "Captured photo -> ${file.name} (${file.length()} bytes)"
+                                        onRecordVerification("camera_photo", CompatibilityStatus.WORKING, "Captured ${file.name} (${file.length()} bytes) in virtual media/.")
                                         onLogHardwareEvent("Camera2", "Still Photo Captured", "Saved JPEG to ${file.absolutePath}", CompatibilityStatus.WORKING)
                                     },
-                                    onError = { err -> cameraFeedback = err }
+                                    onError = { err ->
+                                        cameraFeedback = err
+                                        onRecordVerification("camera_photo", CompatibilityStatus.UNSUPPORTED, err)
+                                    }
                                 )
                             },
                             modifier = Modifier.weight(1f).testTag("camera_photo_button")
@@ -302,8 +309,19 @@ fun HardwareConfigScreen(
                                 val file = cameraBridge.stopVideoRecording()
                                 isRecordingVideo = false
                                 isPreviewRunning = false
-                                cameraFeedback = "Saved MP4 video -> ${file?.name ?: "unknown"}"
-                                onLogHardwareEvent("Camera2", "Video Recorded", "Saved MP4 to ${file?.absolutePath}", CompatibilityStatus.WORKING)
+                                val validFile = file != null && file.exists() && file.length() > 0L
+                                cameraFeedback = if (validFile) "Saved MP4 video -> ${file!!.name} (${file.length()} bytes)" else "Video capture produced empty output."
+                                onRecordVerification(
+                                    "camera_video",
+                                    if (validFile) CompatibilityStatus.WORKING else CompatibilityStatus.UNSUPPORTED,
+                                    if (validFile) "Recorded ${file!!.name} (${file.length()} bytes)." else "MediaRecorder returned empty/missing MP4."
+                                )
+                                onLogHardwareEvent(
+                                    "Camera2",
+                                    if (validFile) "Video Recorded" else "Video Recording Failed",
+                                    if (validFile) "Saved MP4 to ${file?.absolutePath}" else "Output missing or empty.",
+                                    if (validFile) CompatibilityStatus.WORKING else CompatibilityStatus.UNSUPPORTED
+                                )
                             } else {
                                 val id = selectedCameraId ?: lenses.firstOrNull()?.cameraId
                                 val st = textureRef?.surfaceTexture

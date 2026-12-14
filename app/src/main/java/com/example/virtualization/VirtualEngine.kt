@@ -9,7 +9,10 @@ import com.example.core.model.VirtualAppInfo
 import com.example.core.model.VirtualDeviceProfile
 import com.example.packagemanager.ApkParser
 import com.example.runtime.VirtualContainerActivity
+import com.example.runtime.VirtualRuntimeRegistry
 import com.example.storage.VirtualStorageManager
+import com.squareup.moshi.Moshi
+import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
@@ -30,11 +33,14 @@ interface VirtualEngine {
 }
 
 /**
- * Primary no-root application virtualization engine inspired by BlackBox/NewBlackbox (Apache 2.0)
- * and VirtualApp architectural isolation, hardened for Android 14-16:
- * - Marks imported base.apk read-only (Android 14+ DCL policy compliance)
- * - Extracts ARM64 native .so libraries into per-app sandbox lib/arm64 directory
- * - Isolates execution inside `:sandbox` process via VirtualContainerActivity + VirtualContextWrapper
+ * Primary no-root application compatibility container engine:
+ * - Parses full manifest components via BinaryXmlManifestParser
+ * - Enforces Android 14-16 read-only DEX/APK rules (setReadOnly)
+ * - Extracts ARM64 native libraries and optional split APKs
+ * - Launches real guest Application + Activity lifecycle via VirtualInstrumentation + StubActivities
+ *
+ * Security Honesty: Runs inside an isolated `:sandbox` process (same app UID), labeled truthfully
+ * as a Compatibility Container rather than a hardware-isolated Linux UID / VM boundary.
  */
 class SandboxVirtualEngine(
     private val context: Context,
@@ -42,7 +48,11 @@ class SandboxVirtualEngine(
     private val apkParser: ApkParser
 ) : VirtualEngine {
 
-    override val engineName: String = "DroidSpace No-Root Sandbox (Android 16 DEX/Context Engine)"
+    private val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
+    private val profileAdapter = moshi.adapter(VirtualDeviceProfile::class.java)
+    private val appAdapter = moshi.adapter(VirtualAppInfo::class.java)
+
+    override val engineName: String = "DroidSpace No-Root Compatibility Container (Instrumentation + Stubs)"
 
     override suspend fun installApk(
         profile: VirtualDeviceProfile,
@@ -61,7 +71,7 @@ class SandboxVirtualEngine(
             if (!dir.exists()) dir.mkdirs()
         }
 
-        val targetApk = File(installDir, "base.apk")
+        val targetApk = storageManager.resolveSafeChild(installDir, "base.apk")
         if (targetApk.exists()) {
             targetApk.setWritable(true)
             targetApk.delete()
@@ -73,10 +83,12 @@ class SandboxVirtualEngine(
             }
         } ?: error("Failed to read APK stream during virtual installation.")
 
-        // Extract ARM64 native libraries into isolated sandbox nativeLibDir
-        extractNativeLibraries(targetApk, nativeLibDir)
+        require(storageManager.isWithinQuota(profile, 0L)) {
+            "Storage quota (${profile.storageQuotaMb} MB) exceeded for ${profile.name}."
+        }
 
-        // Android 14/15/16 DCL security requirement: dynamically loaded DEX/APK files MUST be read-only
+        extractNativeLibraries(targetApk, nativeLibDir)
+        extractSplitApksIfBundle(targetApk, installDir)
         targetApk.setReadOnly()
 
         return VirtualAppInfo(
@@ -101,39 +113,32 @@ class SandboxVirtualEngine(
             compatibilityVerdict = inspection.verdict,
             compatibilityNotes = inspection.verdictReason,
             instanceSlot = slot,
-            isRunning = false
+            isRunning = false,
+            declaredActivities = inspection.activities,
+            declaredServices = inspection.services,
+            declaredReceivers = inspection.receivers,
+            declaredProviders = inspection.providers
         )
     }
 
     override fun launchApp(context: Context, profile: VirtualDeviceProfile, app: VirtualAppInfo) {
         val intent = Intent(context, VirtualContainerActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            putExtra(VirtualContainerActivity.EXTRA_DEVICE_ID, profile.id)
-            putExtra(VirtualContainerActivity.EXTRA_DEVICE_NAME, profile.name)
-            putExtra(VirtualContainerActivity.EXTRA_MANUFACTURER, profile.manufacturer)
-            putExtra(VirtualContainerActivity.EXTRA_BRAND, profile.brand)
-            putExtra(VirtualContainerActivity.EXTRA_MODEL, profile.model)
-            putExtra(VirtualContainerActivity.EXTRA_CODENAME, profile.deviceCodename)
-            putExtra(VirtualContainerActivity.EXTRA_FINGERPRINT, profile.buildFingerprint)
-            putExtra(VirtualContainerActivity.EXTRA_ANDROID_VERSION, profile.androidVersion)
-            putExtra(VirtualContainerActivity.EXTRA_API_LEVEL, profile.apiLevel)
-            putExtra(VirtualContainerActivity.EXTRA_SCREEN_W, profile.screenWidthPx)
-            putExtra(VirtualContainerActivity.EXTRA_SCREEN_H, profile.screenHeightPx)
-            putExtra(VirtualContainerActivity.EXTRA_DENSITY_DPI, profile.densityDpi)
-            putExtra(VirtualContainerActivity.EXTRA_APP_ID, app.id)
+            putExtra(VirtualContainerActivity.EXTRA_PROFILE_JSON, profileAdapter.toJson(profile))
+            putExtra(VirtualContainerActivity.EXTRA_APP_JSON, appAdapter.toJson(app))
             putExtra(VirtualContainerActivity.EXTRA_PACKAGE_NAME, app.packageName)
             putExtra(VirtualContainerActivity.EXTRA_APP_NAME, app.appName)
             putExtra(VirtualContainerActivity.EXTRA_APK_PATH, app.apkPath)
-            putExtra(VirtualContainerActivity.EXTRA_NATIVE_LIB_DIR, app.nativeLibDir)
             putExtra(VirtualContainerActivity.EXTRA_DATA_DIR, app.dataDir)
             putExtra(VirtualContainerActivity.EXTRA_CACHE_DIR, app.cacheDir)
-            putExtra(VirtualContainerActivity.EXTRA_LAUNCH_ACTIVITY, app.launchActivity)
-            putExtra(VirtualContainerActivity.EXTRA_APP_CLASS, app.applicationClassName)
         }
         context.startActivity(intent)
     }
 
-    override fun stopApp(app: VirtualAppInfo): VirtualAppInfo = app.copy(isRunning = false)
+    override fun stopApp(app: VirtualAppInfo): VirtualAppInfo {
+        VirtualRuntimeRegistry.clearRuntime()
+        return app.copy(isRunning = false)
+    }
 
     override fun uninstallApp(app: VirtualAppInfo) {
         File(app.apkPath).parentFile?.deleteRecursively()
@@ -148,16 +153,29 @@ class SandboxVirtualEngine(
             while (entries.hasMoreElements()) {
                 val entry = entries.nextElement()
                 if (entry.name.startsWith("lib/$preferredAbi/") && entry.name.endsWith(".so")) {
-                    val outFile = File(targetLibDir, entry.name.substringAfterLast('/'))
-                    if (outFile.exists()) {
-                        outFile.setWritable(true)
-                    }
+                    val outFile = storageManager.resolveSafeChild(targetLibDir, entry.name.substringAfterLast('/'))
+                    if (outFile.exists()) outFile.setWritable(true)
                     zip.getInputStream(entry).use { input ->
-                        FileOutputStream(outFile).use { output ->
-                            input.copyTo(output)
-                        }
+                        FileOutputStream(outFile).use { output -> input.copyTo(output) }
                     }
                     outFile.setReadOnly()
+                }
+            }
+        }
+    }
+
+    private fun extractSplitApksIfBundle(apkFile: File, installDir: File) {
+        ZipFile(apkFile).use { zip ->
+            val entries = zip.entries()
+            while (entries.hasMoreElements()) {
+                val entry = entries.nextElement()
+                if (!entry.isDirectory && entry.name.endsWith(".apk") && !entry.name.contains("..")) {
+                    val splitFile = storageManager.resolveSafeChild(installDir, "split_${entry.name.substringAfterLast('/')}")
+                    if (splitFile.exists()) splitFile.setWritable(true)
+                    zip.getInputStream(entry).use { input ->
+                        FileOutputStream(splitFile).use { output -> input.copyTo(output) }
+                    }
+                    splitFile.setReadOnly()
                 }
             }
         }

@@ -25,3 +25,5 @@ dependencyResolutionManagement {
 rootProject.name = "Droid Space"
 
 include(":app")
+include(":guest_sample")
+

@@ -6,6 +6,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.DroidSpaceApplication
 import com.example.core.data.DroidSpaceSettings
+import com.example.core.data.VerificationCheckEntity
 import com.example.core.data.VirtualPermissionEntity
 import com.example.core.model.ApkInspectionReport
 import com.example.core.model.CompatibilityMatrixItem
@@ -58,6 +59,11 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
 
     val settings: StateFlow<DroidSpaceSettings> = repo.preferences.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), DroidSpaceSettings())
+
+    val verificationChecks: StateFlow<Map<String, VerificationCheckEntity>> = repo.verificationChecksFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
+    val hasSampleGuestApk: Boolean by lazy { repo.hasBundledSampleGuestApk() }
 
     private val _selectedDeviceId = MutableStateFlow<String?>(null)
     val selectedDeviceId: StateFlow<String?> = _selectedDeviceId.asStateFlow()
@@ -146,6 +152,13 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             locationBridge.observeLocation().collect { snap ->
                 _locationSnapshot.value = snap
+                if (snap.latitude != null && snap.longitude != null) {
+                    repo.recordVerification(
+                        "location_bridge",
+                        CompatibilityStatus.WORKING,
+                        "Fix via ${snap.provider ?: "host"} (±${snap.accuracyMeters ?: 0f}m)"
+                    )
+                }
             }
         }
     }
@@ -160,8 +173,10 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
             _isMicMonitoring.value = false
             res.onSuccess { frames ->
                 _statusBanner.value = "Microphone bridge verified ($frames PCM frames sampled)."
+                repo.recordVerification("audio_mic_capture", CompatibilityStatus.WORKING, "$frames samples read via AudioRecord.")
                 logDiagnostic("Audio Bridge", "Microphone Capture Verified", "$frames samples read via AudioRecord.", CompatibilityStatus.WORKING)
             }.onFailure { err ->
+                repo.recordVerification("audio_mic_capture", CompatibilityStatus.UNSUPPORTED, err.message ?: "Mic failed")
                 _statusBanner.value = err.message ?: "Microphone test failed."
             }
         }
@@ -171,6 +186,7 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             audioBridge.playSpeakerTestTone()
             _statusBanner.value = "Speaker output test tone played (528 Hz)."
+            repo.recordVerification("audio_speaker_output", CompatibilityStatus.WORKING, "528 Hz PCM static tone played via AudioTrack.")
             logDiagnostic("Audio Bridge", "Speaker Output Verified", "528 Hz PCM static tone played via AudioTrack.", CompatibilityStatus.WORKING)
         }
     }
@@ -225,6 +241,20 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                 }
                 .onFailure { err ->
                     _statusBanner.value = "APK inspection failed: ${err.message}"
+                }
+        }
+    }
+
+    fun inspectSampleGuestApk() {
+        viewModelScope.launch {
+            _statusBanner.value = "Staging bundled DroidSpace Sample Guest APK..."
+            repo.inspectBundledSampleGuestApk()
+                .onSuccess { (uri, report) ->
+                    _pendingApkInspection.value = uri to report
+                    _statusBanner.value = "Parsed ${report.appName} (${report.launchActivity ?: "no launcher"})"
+                }
+                .onFailure { err ->
+                    _statusBanner.value = "Sample guest APK unavailable: ${err.message}"
                 }
         }
     }
@@ -310,6 +340,11 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
             profileB.storageFolderName
         )
         viewModelScope.launch {
+            repo.recordVerification(
+                "storage_isolation",
+                if (isolated) CompatibilityStatus.WORKING else CompatibilityStatus.UNSUPPORTED,
+                if (isolated) "Verified ${profileA.name} vs ${profileB.name} canonical isolation." else "Path collision detected!"
+            )
             logDiagnostic(
                 "Storage Isolation",
                 "Verified ${profileA.name} vs ${profileB.name}",
@@ -346,6 +381,12 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                 .onFailure { err ->
                     _statusBanner.value = "Backup restore failed: ${err.message}"
                 }
+        }
+    }
+
+    fun recordVerification(key: String, status: CompatibilityStatus, detail: String) {
+        viewModelScope.launch {
+            repo.recordVerification(key, status, detail)
         }
     }
 
@@ -386,13 +427,28 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
     fun getDeviceMediaDir(profile: VirtualDeviceProfile): java.io.File =
         repo.storageManager.mediaDir(profile.storageFolderName).apply { mkdirs() }
 
-    fun buildSamsungCameraMatrix(): List<CompatibilityMatrixItem> {
+    private fun verifiedStatusOrDefault(
+        checks: Map<String, VerificationCheckEntity>,
+        key: String,
+        fallback: CompatibilityStatus
+    ): CompatibilityStatus {
+        val raw = checks[key]?.status ?: return fallback
+        return runCatching { CompatibilityStatus.valueOf(raw) }.getOrDefault(fallback)
+    }
+
+    fun buildSamsungCameraMatrix(checks: Map<String, VerificationCheckEntity> = verificationChecks.value): List<CompatibilityMatrixItem> {
         val host = _hostCapabilities.value
         val samsungInstalled = apps.value.firstOrNull {
             it.packageName == "com.sec.android.app.camera" ||
                 it.missingFrameworkDeps.any { dep -> dep.contains("SemCamera", true) || dep.contains("samsung", true) }
         }
         val hasImportedSamsung = samsungInstalled != null
+        val previewVerified = checks["camera_preview"]
+        val photoVerified = checks["camera_photo"]
+        val videoVerified = checks["camera_video"]
+        val hasLenses = _cameraLenses.value.isNotEmpty()
+        val hasCamPerm = cameraBridge.hasCameraPermission()
+
         return listOf(
             CompatibilityMatrixItem(
                 module = "Samsung Camera",
@@ -401,69 +457,77 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                 details = if (hasImportedSamsung) {
                     "Imported ${samsungInstalled?.packageName} (${samsungInstalled?.versionName}) into sandbox."
                 } else {
-                    "Ready via APK Importer (SAF OpenDocument). Import com.sec.android.app.camera APK to verify."
+                    "Not yet tested: import com.sec.android.app.camera APK via APK Importer (SAF)."
                 }
             ),
             CompatibilityMatrixItem(
                 module = "Samsung Camera",
-                stage = "2. Package Parsing & Dependency Scan",
+                stage = "2. Binary AXML & Dependency Scan",
                 status = if (hasImportedSamsung) CompatibilityStatus.WORKING else CompatibilityStatus.NOT_TESTED,
                 details = if (hasImportedSamsung) {
                     "Detected markers: ${samsungInstalled?.missingFrameworkDeps?.joinToString().orEmpty()}"
                 } else {
-                    "Scans AndroidManifest.xml + classes*.dex for SemCamera, sep_basic, and ARM64 .so libs."
+                    "Not yet tested for Samsung APK; binary AXML + DEX marker scan runs during import."
                 }
             ),
             CompatibilityMatrixItem(
                 module = "Samsung Camera",
                 stage = "3. Application Launch (:sandbox)",
-                status = if (host.samsungFrameworkPresent) CompatibilityStatus.WORKING else CompatibilityStatus.UNSUPPORTED,
+                status = if (host.samsungFrameworkPresent) {
+                    verifiedStatusOrDefault(checks, "guest_activity_execution", CompatibilityStatus.NOT_TESTED)
+                } else {
+                    CompatibilityStatus.UNSUPPORTED
+                },
                 details = if (host.samsungFrameworkPresent) {
                     "Host provides Samsung framework classes."
                 } else {
-                    "Fails on non-Samsung hosts (${host.hostManufacturer} ${host.hostModel})."
+                    "Blocked on non-Samsung hosts (${host.hostManufacturer} ${host.hostModel})."
                 },
                 limitationReason = if (host.samsungFrameworkPresent) null else "Missing /system/framework/semcamera.jar & com.samsung.android.camera.core.SemCamera (NoClassDefFoundError)."
             ),
             CompatibilityMatrixItem(
                 module = "Samsung Camera",
                 stage = "4. UI Rendering (One UI SEP)",
-                status = if (host.samsungFrameworkPresent) CompatibilityStatus.WORKING else CompatibilityStatus.UNSUPPORTED,
+                status = if (host.samsungFrameworkPresent) CompatibilityStatus.NOT_TESTED else CompatibilityStatus.UNSUPPORTED,
                 details = "Requires Samsung Experience Platform (sep_basic) framework resources.",
                 limitationReason = if (host.samsungFrameworkPresent) null else "Missing One UI sep_basic resource table and Samsung shared libraries."
             ),
             CompatibilityMatrixItem(
                 module = "Host Camera2 Bridge",
                 stage = "5. Camera Preview Streaming",
-                status = if (_cameraLenses.value.isNotEmpty() && cameraBridge.hasCameraPermission()) {
-                    CompatibilityStatus.WORKING
-                } else if (_cameraLenses.value.isNotEmpty()) {
-                    CompatibilityStatus.PARTIALLY_WORKING
-                } else {
-                    CompatibilityStatus.UNSUPPORTED
+                status = when {
+                    !hasLenses -> CompatibilityStatus.UNSUPPORTED
+                    previewVerified != null -> verifiedStatusOrDefault(checks, "camera_preview", CompatibilityStatus.NOT_TESTED)
+                    !hasCamPerm -> CompatibilityStatus.PARTIALLY_WORKING
+                    else -> CompatibilityStatus.NOT_TESTED
                 },
-                details = "Standard Camera2 preview via host CameraManager (${_cameraLenses.value.size} lens(es) detected).",
-                limitationReason = if (cameraBridge.hasCameraPermission()) null else "Grant CAMERA permission in Permission Manager or Hardware Lab."
+                details = previewVerified?.detail
+                    ?: "Run Start Preview in Hardware Lab to verify Camera2 stream (${_cameraLenses.value.size} lens(es) enumerated).",
+                limitationReason = if (!hasCamPerm) "Grant CAMERA permission in Permission Manager or Hardware Lab first." else null
             ),
             CompatibilityMatrixItem(
                 module = "Host Camera2 Bridge",
                 stage = "6. Still Photo Capture (JPEG)",
-                status = if (_cameraLenses.value.isNotEmpty() && cameraBridge.hasCameraPermission()) {
-                    CompatibilityStatus.WORKING
-                } else {
-                    CompatibilityStatus.PARTIALLY_WORKING
+                status = when {
+                    !hasLenses -> CompatibilityStatus.UNSUPPORTED
+                    photoVerified != null -> verifiedStatusOrDefault(checks, "camera_photo", CompatibilityStatus.NOT_TESTED)
+                    !hasCamPerm -> CompatibilityStatus.PARTIALLY_WORKING
+                    else -> CompatibilityStatus.NOT_TESTED
                 },
-                details = "Saves real JPEG frames directly into active virtual device media/ directory."
+                details = photoVerified?.detail
+                    ?: "Run Photo capture in Hardware Lab to verify JPEG write into virtual media/ directory."
             ),
             CompatibilityMatrixItem(
                 module = "Host Camera2 Bridge",
                 stage = "7. Video Recording (MP4/H.264)",
-                status = if (_cameraLenses.value.isNotEmpty() && cameraBridge.hasCameraPermission()) {
-                    CompatibilityStatus.WORKING
-                } else {
-                    CompatibilityStatus.PARTIALLY_WORKING
+                status = when {
+                    !hasLenses -> CompatibilityStatus.UNSUPPORTED
+                    videoVerified != null -> verifiedStatusOrDefault(checks, "camera_video", CompatibilityStatus.NOT_TESTED)
+                    !hasCamPerm -> CompatibilityStatus.PARTIALLY_WORKING
+                    else -> CompatibilityStatus.NOT_TESTED
                 },
-                details = "Records real MP4 video via Camera2 + MediaRecorder into isolated media/ directory."
+                details = videoVerified?.detail
+                    ?: "Run Record MP4 Video in Hardware Lab to verify Camera2 + MediaRecorder pipeline."
             ),
             CompatibilityMatrixItem(
                 module = "Samsung Camera",
@@ -475,21 +539,48 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
         )
     }
 
-    fun buildPlatformCompatibilityMatrix(): List<CompatibilityMatrixItem> {
+    fun buildPlatformCompatibilityMatrix(checks: Map<String, VerificationCheckEntity> = verificationChecks.value): List<CompatibilityMatrixItem> {
         val host = _hostCapabilities.value
+        val guestExec = checks["guest_activity_execution"]
+        val guestApp = checks["guest_application_lifecycle"]
+        val isolationCheck = checks["storage_isolation"]
+        val micCheck = checks["audio_mic_capture"]
+        val spkCheck = checks["audio_speaker_output"]
+
+        val audioSensorStatus = when {
+            micCheck?.status == "WORKING" && spkCheck?.status == "WORKING" -> CompatibilityStatus.WORKING
+            micCheck != null || spkCheck != null -> CompatibilityStatus.PARTIALLY_WORKING
+            else -> CompatibilityStatus.NOT_TESTED
+        }
+
         return listOf(
             CompatibilityMatrixItem(
                 module = "Virtualization Engine",
-                stage = "No-Root User-Space Sandbox (Android 16)",
-                status = CompatibilityStatus.WORKING,
-                details = "DexClassLoader (read-only DEX), VirtualContextWrapper storage isolation, and :sandbox crash containment."
+                stage = "No-Root Compatibility Container (Instrumentation + Stubs)",
+                status = when {
+                    guestExec != null -> verifiedStatusOrDefault(checks, "guest_activity_execution", CompatibilityStatus.NOT_TESTED)
+                    guestApp != null -> CompatibilityStatus.PARTIALLY_WORKING
+                    else -> CompatibilityStatus.NOT_TESTED
+                },
+                details = guestExec?.detail
+                    ?: guestApp?.detail
+                    ?: "Not yet verified in live run. Launch an imported APK (e.g. Sample Guest APK) to test Instrumentation + Stub Activity execution.",
+                limitationReason = "Runs in :sandbox compatibility container (same Linux UID as host); does not enforce kernel/SELinux UID sandboxing."
+            ),
+            CompatibilityMatrixItem(
+                module = "Storage & Identity",
+                stage = "Isolated Data, VirtualSharedPreferences & Configuration Scaling",
+                status = verifiedStatusOrDefault(checks, "storage_isolation", CompatibilityStatus.NOT_TESTED),
+                details = isolationCheck?.detail
+                    ?: "Run Cross-Device Isolation Audit in Storage Manager or execute a guest app to record verification.",
+                limitationReason = "Build.VERSION.SDK_INT and hardware Keystore attestation remain physical host values and cannot be spoofed without root/AVF."
             ),
             CompatibilityMatrixItem(
                 module = "Legacy Engines",
                 stage = "VirtualApp / VirtualXposed (YAHFA/SandHook)",
                 status = CompatibilityStatus.UNSUPPORTED,
-                details = "Researched & audited: legacy hooks crash on Android 14-16 ART & hidden-API restrictions.",
-                limitationReason = "Replaced with BlackBox/NewBlackbox-derived Android 16 sandbox + stub activity architecture."
+                details = "Researched & audited: legacy native/Java hooks crash on Android 14-16 ART & hidden-API restrictions.",
+                limitationReason = "Replaced with Binder-less Instrumentation + Stub fallback compatibility container in `:sandbox`."
             ),
             CompatibilityMatrixItem(
                 module = "Full VM Backend",
@@ -506,9 +597,10 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
             ),
             CompatibilityMatrixItem(
                 module = "Hardware Bridges",
-                stage = "Audio, Sensors & Location",
-                status = CompatibilityStatus.WORKING,
-                details = "${_sensorInventory.value.size} host sensors, AudioRecord/AudioTrack, and LocationManager passthrough ready."
+                stage = "Binder IPC Bridge (Audio, Sensors & Location)",
+                status = audioSensorStatus,
+                details = micCheck?.detail ?: spkCheck?.detail
+                    ?: "${_sensorInventory.value.size} host sensors enumerated. Run Mic/Speaker tests in Hardware Lab to verify live IPC bridge."
             )
         )
     }
