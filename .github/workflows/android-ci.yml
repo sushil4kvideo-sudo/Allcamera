@@ -9,6 +9,8 @@ on:
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
+    env:
+      RELEASE_SIGNING_CONFIGURED: ${{ secrets.KEYSTORE_BASE64 != '' && secrets.STORE_PASSWORD != '' && secrets.KEY_PASSWORD != '' }}
 
     steps:
       - name: Checkout repository
@@ -44,17 +46,18 @@ jobs:
         run: ./gradlew :app:assembleDebug --stacktrace
 
       - name: Build Signed Release APK (when signing secrets configured)
-        if: ${{ secrets.KEYSTORE_BASE64 != '' && secrets.STORE_PASSWORD != '' && secrets.KEY_PASSWORD != '' }}
+        if: ${{ env.RELEASE_SIGNING_CONFIGURED == 'true' }}
         env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 --decode > "${{ github.workspace }}/release-upload-key.jks"
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "${{ github.workspace }}/release-upload-key.jks"
           export KEYSTORE_PATH="${{ github.workspace }}/release-upload-key.jks"
           ./gradlew :app:assembleRelease --stacktrace
 
       - name: Build Genuine Unsigned Release APK (when no signing secrets configured)
-        if: ${{ secrets.KEYSTORE_BASE64 == '' || secrets.STORE_PASSWORD == '' || secrets.KEY_PASSWORD == '' }}
+        if: ${{ env.RELEASE_SIGNING_CONFIGURED != 'true' }}
         run: |
           cat << 'EOF' > /tmp/ci-unsigned.init.gradle
           gradle.beforeProject { proj ->
