@@ -137,21 +137,48 @@ object VirtualRuntimeRegistry {
         )
 
         var guestApplication: Application? = null
+        var guestApplicationStartupDegraded = false
         if (!appInfo.applicationClassName.isNullOrBlank()) {
-            val appClazz = dexClassLoader.loadClass(appInfo.applicationClassName)
-            val created = appClazz.getDeclaredConstructor().newInstance() as Application
-            val attachMethod = android.content.ContextWrapper::class.java
-                .getDeclaredMethod("attachBaseContext", Context::class.java)
-            attachMethod.isAccessible = true
-            attachMethod.invoke(created, appVirtualContext)
-            created.onCreate()
-            guestApplication = created
-            recordVerification(
-                hostContext,
-                "guest_application_lifecycle",
-                CompatibilityStatus.WORKING,
-                "Executed ${appInfo.applicationClassName}.attachBaseContext + onCreate() inside sandbox."
-            )
+            try {
+                val appClazz = dexClassLoader.loadClass(appInfo.applicationClassName)
+                val created = appClazz.getDeclaredConstructor().newInstance() as Application
+                val attachMethod = android.content.ContextWrapper::class.java
+                    .getDeclaredMethod("attachBaseContext", Context::class.java)
+                attachMethod.isAccessible = true
+                attachMethod.invoke(created, appVirtualContext)
+                created.onCreate()
+                guestApplication = created
+                recordVerification(
+                    hostContext,
+                    "guest_application_lifecycle",
+                    CompatibilityStatus.WORKING,
+                    "Executed ${appInfo.applicationClassName}.attachBaseContext + onCreate() inside sandbox."
+                )
+            } catch (failure: Throwable) {
+                if (!SamsungCameraStartupRecovery.shouldContinueWithoutApplicationOnCreate(
+                        appInfo.packageName,
+                        failure
+                    )
+                ) {
+                    throw failure
+                }
+
+                // The Samsung Camera framework feature XML is not available on non-Samsung hosts.
+                // Skip only this known failing Application startup hook and still try the declared
+                // launcher Activity. The Activity may continue to report additional unsupported
+                // Samsung framework dependencies; this is a recovery attempt, not an emulation.
+                guestApplication = null
+                guestApplicationStartupDegraded = true
+                val detail = "Skipped ${appInfo.applicationClassName}.onCreate() after Samsung " +
+                    "Camera reported an invalid/missing framework feature file. Attempting launcher " +
+                    "Activity without guest Application initialization. Cause: ${failure.message}"
+                recordVerification(
+                    hostContext,
+                    "guest_application_lifecycle",
+                    CompatibilityStatus.PARTIALLY_WORKING,
+                    detail
+                )
+            }
         }
 
         VirtualContentProviderHost.registerManifestProviders(
@@ -169,7 +196,12 @@ object VirtualRuntimeRegistry {
             appVirtualContext = appVirtualContext,
             guestApplication = guestApplication,
             dataDir = dataDir,
-            cacheDir = cacheDir
+            cacheDir = cacheDir,
+            executionMode = if (guestApplicationStartupDegraded) {
+                "SAMSUNG_APPLICATION_STARTUP_DEGRADED"
+            } else {
+                "PENDING"
+            }
         )
         activeRuntime = runtime
         return runtime
