@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Hardware Bridge Permissions (least-privilege, runtime-requested where dangerous) -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
+    <uses-feature android:name="android.hardware.location.gps" android:required="false" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+
+    <application
+        android:name=".DroidSpaceApplication"
+        android:allowBackup="true"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.MyApplication">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:theme="@style/Theme.MyApplication">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Isolated Sandbox Process Activity for Virtual Guest APK Execution & Crash Containment -->
+        <activity
+            android:name=".runtime.VirtualContainerActivity"
+            android:exported="false"
+            android:label="@string/sandbox_process_label"
+            android:process=":sandbox"
+            android:theme="@style/Theme.MyApplication" />
+
+        <!-- Pre-declared Stub Activities (BlackBox/VirtualApp style) for guest multi-activity routing -->
+        <activity
+            android:name=".runtime.StubActivityP0"
+            android:exported="false"
+            android:process=":sandbox"
+            android:theme="@style/Theme.MyApplication" />
+        <activity
+            android:name=".runtime.StubActivityP1"
+            android:exported="false"
+            android:process=":sandbox"
+            android:theme="@style/Theme.MyApplication" />
+
+    </application>
+
+</manifest>

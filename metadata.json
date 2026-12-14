@@ -1,0 +1,6 @@
+{
+  "name": "Droid Space",
+  "description": "No-root Android virtualization and isolated multi-profile application sandbox platform with real hardware bridges and compatibility diagnostics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

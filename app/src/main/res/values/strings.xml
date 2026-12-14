@@ -1,0 +1,10 @@
+<resources>
+    <string name="app_name">Droid Space</string>
+    <string name="sandbox_process_label">Droid Space Virtual Runtime</string>
+    <string name="cd_hero_banner">Droid Space virtual container cluster illustration</string>
+    <string name="cd_nav_back">Navigate back</string>
+    <string name="cd_start_device">Start virtual device</string>
+    <string name="cd_stop_device">Stop virtual device</string>
+    <string name="cd_import_apk">Import APK file</string>
+    <string name="cd_camera_preview">Live host camera bridge preview</string>
+</resources>
