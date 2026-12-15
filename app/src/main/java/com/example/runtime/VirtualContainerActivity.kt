@@ -161,37 +161,58 @@ class VirtualContainerActivity : ComponentActivity() {
             compatibilityNotes = ""
         )
 
-        // Full-package Samsung Camera preflight: route before Application, ContentProviders,
-        // guest ClassLoader or Activity code can be initialized. A Samsung virtual profile is not
-        // evidence that the physical host has Samsung's framework.
-        val samsungPreflight = SamsungCameraStartupRecovery.preflight(resolvedAppInfo.packageName)
-        if (samsungPreflight.requiresCamera2Bridge) {
-            SamsungCameraStartupRecovery.clearExpectedPreflightCrashReport(dataDir)
-            VirtualRuntimeRegistry.recordVerification(
-                applicationContext,
-                "samsung_camera_guest_execution",
-                CompatibilityStatus.UNSUPPORTED,
-                "Original Samsung Camera APK was not started. ${samsungPreflight.diagnostic}"
-            )
-            val bridgeStarted = SandboxCrashBridge.launchRecoveryOrCameraBridge(
-                caller = this,
-                appInfo = resolvedAppInfo,
-                profile = profile,
-                fallbackAppName = resolvedAppInfo.appName,
-                fallbackPackageName = resolvedAppInfo.packageName,
-                errorText = samsungPreflight.diagnostic
-            )
-            if (!bridgeStarted) {
+        // Samsung Camera must run as the OEM-installed host app so it can access genuine
+        // One UI resources, Samsung framework APIs, vendor services and the host camera HAL.
+        // Do not run the imported APK in the guest ClassLoader and never substitute Camera2 UI.
+        if (SamsungCameraStartupRecovery.isSamsungCameraPackage(resolvedAppInfo.packageName)) {
+            val hostCamera = SamsungCameraStartupRecovery.resolveOfficialHostCameraLaunch(this)
+            val launchIntent = hostCamera.launchIntent
+            if (launchIntent != null) {
+                try {
+                    startActivity(launchIntent)
+                    VirtualRuntimeRegistry.recordVerification(
+                        applicationContext,
+                        "samsung_camera_guest_execution",
+                        CompatibilityStatus.WORKING,
+                        hostCamera.diagnostic
+                    )
+                    finish()
+                } catch (t: Throwable) {
+                    val detail = "Unable to open the official Samsung Camera host app: ${t.javaClass.simpleName}: ${t.message}"
+                    VirtualRuntimeRegistry.recordVerification(
+                        applicationContext,
+                        "samsung_camera_guest_execution",
+                        CompatibilityStatus.UNSUPPORTED,
+                        detail
+                    )
+                    showDiagnosticOrCrashScreen(
+                        appName = resolvedAppInfo.appName,
+                        packageName = resolvedAppInfo.packageName,
+                        profile = profile,
+                        isProbe = false,
+                        errorText = detail,
+                        traces = listOf("Camera2 fallback is disabled for the original Samsung Camera package.")
+                    )
+                }
+            } else {
+                VirtualRuntimeRegistry.recordVerification(
+                    applicationContext,
+                    "samsung_camera_guest_execution",
+                    CompatibilityStatus.UNSUPPORTED,
+                    hostCamera.diagnostic
+                )
                 showDiagnosticOrCrashScreen(
                     appName = resolvedAppInfo.appName,
                     packageName = resolvedAppInfo.packageName,
                     profile = profile,
                     isProbe = false,
-                    errorText = "Samsung Camera is unsupported on this physical host and Camera2 Bridge could not be opened. ${samsungPreflight.diagnostic}",
-                    traces = listOf("Original guest Application/providers/Activity were not initialized.")
+                    errorText = hostCamera.diagnostic,
+                    traces = listOf(
+                        "The imported Samsung Camera guest APK was not initialized.",
+                        "Camera2 fallback is disabled; Droid Space will not replace Samsung Camera with another UI."
+                    )
                 )
             }
-            finish()
             return
         }
 

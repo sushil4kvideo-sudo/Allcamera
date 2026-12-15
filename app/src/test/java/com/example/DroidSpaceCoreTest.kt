@@ -702,41 +702,52 @@ class DroidSpaceCoreTest {
     }
 
     @Test
-    fun `Samsung Camera preflight uses physical host compatibility and preserves normal guests`() {
+    fun `official Samsung Camera launches only from a Samsung host with the preinstalled system package`() {
         assertTrue(
-            SamsungCameraStartupRecovery.requiresCamera2Fallback(
-                SamsungCameraStartupRecovery.SAMSUNG_CAMERA_PACKAGE,
-                "motorola",
-                "motorola",
-                false
-            )
-        )
-        assertFalse(
-            SamsungCameraStartupRecovery.requiresCamera2Fallback(
+            SamsungCameraStartupRecovery.shouldLaunchOfficialHostCamera(
                 SamsungCameraStartupRecovery.SAMSUNG_CAMERA_PACKAGE,
                 "samsung",
                 "samsung",
-                true
+                cameraPackageInstalled = true,
+                cameraPackageIsSystemApp = true
             )
         )
         assertFalse(
-            SamsungCameraStartupRecovery.requiresCamera2Fallback(
+            SamsungCameraStartupRecovery.shouldLaunchOfficialHostCamera(
+                SamsungCameraStartupRecovery.SAMSUNG_CAMERA_PACKAGE,
+                "motorola",
+                "motorola",
+                cameraPackageInstalled = true,
+                cameraPackageIsSystemApp = true
+            )
+        )
+        assertFalse(
+            SamsungCameraStartupRecovery.shouldLaunchOfficialHostCamera(
+                SamsungCameraStartupRecovery.SAMSUNG_CAMERA_PACKAGE,
+                "samsung",
+                "samsung",
+                cameraPackageInstalled = false,
+                cameraPackageIsSystemApp = false
+            )
+        )
+        assertFalse(
+            SamsungCameraStartupRecovery.shouldLaunchOfficialHostCamera(
+                SamsungCameraStartupRecovery.SAMSUNG_CAMERA_PACKAGE,
+                "samsung",
+                "samsung",
+                cameraPackageInstalled = true,
+                cameraPackageIsSystemApp = false
+            )
+        )
+        assertFalse(
+            SamsungCameraStartupRecovery.shouldLaunchOfficialHostCamera(
                 "com.example.normalguest",
-                "motorola",
-                "motorola",
-                false
+                "samsung",
+                "samsung",
+                cameraPackageInstalled = true,
+                cameraPackageIsSystemApp = true
             )
         )
-
-        val preflight = SamsungCameraStartupRecovery.preflight(
-            SamsungCameraStartupRecovery.SAMSUNG_CAMERA_PACKAGE,
-            "motorola",
-            "motorola",
-            false
-        )
-        assertTrue(preflight.requiresCamera2Bridge)
-        assertTrue(preflight.diagnostic.contains("original Samsung Camera APK"))
-        assertTrue(preflight.diagnostic.contains("native host Camera2 bridge"))
     }
 
     @Test

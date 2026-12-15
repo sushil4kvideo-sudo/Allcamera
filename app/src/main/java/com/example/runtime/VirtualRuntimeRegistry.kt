@@ -146,17 +146,18 @@ object VirtualRuntimeRegistry {
         profile: VirtualDeviceProfile,
         appInfo: VirtualAppInfo
     ): LoadedGuestRuntime {
-        // Preflight against the physical host before creating a guest ClassLoader or executing any
-        // Samsung Application/provider/Activity bytecode. A virtual Samsung profile is not OEM support.
-        val samsungPreflight = SamsungCameraStartupRecovery.preflight(appInfo.packageName)
-        if (samsungPreflight.requiresCamera2Bridge) {
+        // Samsung Camera is deliberately not initialized through the guest ClassLoader. The
+        // VirtualContainerActivity must hand off to the OEM-installed host package instead.
+        if (SamsungCameraStartupRecovery.isSamsungCameraPackage(appInfo.packageName)) {
+            val detail = "The original Samsung Camera package must run through the OEM-installed host app; " +
+                "loading its imported APK inside the generic guest process is unsupported. Camera2 fallback is disabled."
             recordVerification(
                 hostContext,
                 "samsung_camera_preflight",
                 CompatibilityStatus.UNSUPPORTED,
-                samsungPreflight.diagnostic
+                detail
             )
-            throw SamsungCameraUnsupportedHostException(samsungPreflight.diagnostic)
+            throw SamsungCameraUnsupportedHostException(detail)
         }
 
         val current = activeRuntime
