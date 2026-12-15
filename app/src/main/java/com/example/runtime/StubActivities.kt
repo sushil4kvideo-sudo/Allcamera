@@ -61,8 +61,10 @@ open class BaseStubActivity : Activity() {
 
         activeRuntimeRef = runtime
 
-        val targetClass = intent?.getStringExtra(VirtualRuntimeRegistry.EXTRA_TARGET_ACTIVITY)
+        val requestedTarget = intent?.getStringExtra(VirtualRuntimeRegistry.EXTRA_TARGET_ACTIVITY)
             ?: runtime.appInfo.launchActivity
+        val targetClass = runtime.resolveGuestActivityClass(requestedTarget)
+            ?: runtime.resolveGuestLaunchActivity()
 
         if (targetClass.isNullOrBlank()) {
             finish()

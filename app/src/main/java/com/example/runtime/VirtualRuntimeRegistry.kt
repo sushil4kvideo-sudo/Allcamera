@@ -36,6 +36,22 @@ data class LoadedGuestRuntime(
     var instrumentationActive: Boolean = false,
     var executionMode: String = "PENDING"
 ) {
+    fun resolveGuestActivityClass(requestedClass: String?): String? =
+        GuestActivityResolver.resolveRequestedActivity(
+            packageName = appInfo.packageName,
+            requestedClass = requestedClass,
+            persistedDeclarations = appInfo.declaredActivities,
+            packageManagerActivities = guestPackageInfo?.activities
+        )
+
+    fun resolveGuestLaunchActivity(): String? =
+        GuestActivityResolver.resolveLaunchActivity(
+            packageName = appInfo.packageName,
+            preferredClass = appInfo.launchActivity,
+            persistedDeclarations = appInfo.declaredActivities,
+            packageManagerActivities = guestPackageInfo?.activities
+        )
+
     fun resolveActivityInfo(className: String): android.content.pm.ActivityInfo? =
         guestPackageInfo?.activities?.firstOrNull {
             val resolvedName = if (it.name?.startsWith(".") == true) "${appInfo.packageName}${it.name}" else it.name
@@ -210,6 +226,40 @@ object VirtualRuntimeRegistry {
             }
         }.getOrNull()
 
+        // Validate persisted launch metadata against the APK's actual Activity declarations.
+        // Older app rows may carry a host class; never pass that class to the guest DexClassLoader.
+        val repairedLaunchActivity = GuestActivityResolver.resolveLaunchActivity(
+            packageName = appInfo.packageName,
+            preferredClass = appInfo.launchActivity,
+            persistedDeclarations = appInfo.declaredActivities,
+            packageManagerActivities = pkgInfo?.activities
+        )
+        if (repairedLaunchActivity.isNullOrBlank()) {
+            throw IllegalStateException(
+                "APK " + appInfo.packageName + " has no loadable Activity in its own manifest. " +
+                    "Saved launchActivity=" + appInfo.launchActivity +
+                    "; manifest Activities=" + appInfo.declaredActivities.joinToString()
+            )
+        }
+        val runtimeAppInfo = appInfo.copy(launchActivity = repairedLaunchActivity)
+        if (runtimeAppInfo.launchActivity != appInfo.launchActivity) {
+            recordVerification(
+                hostContext,
+                "guest_activity_target",
+                CompatibilityStatus.PARTIALLY_WORKING,
+                "Repaired stale/invalid launch Activity '" + appInfo.launchActivity + "' to '" +
+                    repairedLaunchActivity + "' using the installed APK manifest. Host Activities are never loaded from a guest APK."
+            )
+        } else {
+            recordVerification(
+                hostContext,
+                "guest_activity_target",
+                CompatibilityStatus.WORKING,
+                "Launch Activity '" + repairedLaunchActivity + "' belongs to " +
+                    appInfo.packageName + " and is declared by its APK."
+            )
+        }
+
         val splitPaths = splitApks.map { it.absolutePath }.toTypedArray()
         val guestAppInfo = (pkgInfo?.applicationInfo ?: ApplicationInfo()).apply {
             sourceDir = apkFile.absolutePath
@@ -255,7 +305,7 @@ object VirtualRuntimeRegistry {
         val appVirtualContext = VirtualContextWrapper(
             base = hostContext.applicationContext,
             profile = profile,
-            appInfoModel = appInfo,
+            appInfoModel = runtimeAppInfo,
             virtualDataDir = dataDir,
             virtualCacheDir = cacheDir,
             guestClassLoader = dexClassLoader,
@@ -319,7 +369,7 @@ object VirtualRuntimeRegistry {
 
         val runtime = LoadedGuestRuntime(
             profile = profile,
-            appInfo = appInfo,
+            appInfo = runtimeAppInfo,
             dexClassLoader = dexClassLoader,
             guestResources = guestResources,
             guestPackageInfo = pkgInfo,
@@ -354,10 +404,11 @@ object VirtualRuntimeRegistry {
         val targetComp = rawIntent.component
         val targetClass = targetComp?.className
 
+        // Do not classify a host Activity as guest just because caller.getPackageName() leaked
+        // the host package. Only explicit guest-package components or manifest guest classes route.
         val isInternalGuest = targetClass != null &&
             (targetComp.packageName == runtime.appInfo.packageName ||
-                targetComp.packageName == caller.packageName ||
-                targetClass in runtime.appInfo.declaredActivities)
+                runtime.resolveGuestActivityClass(targetClass) != null)
 
         if (!isInternalGuest || isStubActivity(targetClass)) {
             return rawIntent

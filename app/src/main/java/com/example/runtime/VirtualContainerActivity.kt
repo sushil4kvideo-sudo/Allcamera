@@ -223,7 +223,9 @@ class VirtualContainerActivity : ComponentActivity() {
 
         window.decorView.post {
             try {
-                VirtualRuntimeRegistry.loadPackage(this, profile, resolvedAppInfo)
+                val loadedRuntime = VirtualRuntimeRegistry.loadPackage(this, profile, resolvedAppInfo)
+                val guestLaunchActivity = loadedRuntime.resolveGuestLaunchActivity()
+                    ?: error("No loadable Activity declared by guest package " + resolvedAppInfo.packageName)
                 val hookOk = VirtualInstrumentation.installIfNeeded(this)
                 if (!hookOk) {
                     val hookFailure = VirtualInstrumentation.installFailureReason()
@@ -263,10 +265,10 @@ class VirtualContainerActivity : ComponentActivity() {
                 val stubClass = VirtualRuntimeRegistry.nextStubClass()
                 val guestLaunchIntent = Intent(Intent.ACTION_MAIN).apply {
                     addCategory(Intent.CATEGORY_LAUNCHER)
-                    setClassName(resolvedAppInfo.packageName, resolvedAppInfo.launchActivity!!)
+                    setClassName(resolvedAppInfo.packageName, guestLaunchActivity)
                 }
                 val launchIntent = Intent(this, stubClass).apply {
-                    putExtra(VirtualRuntimeRegistry.EXTRA_TARGET_ACTIVITY, resolvedAppInfo.launchActivity)
+                    putExtra(VirtualRuntimeRegistry.EXTRA_TARGET_ACTIVITY, guestLaunchActivity)
                     putExtra(VirtualRuntimeRegistry.EXTRA_GUEST_LAUNCH_INTENT, guestLaunchIntent)
                 }
                 startActivity(launchIntent)

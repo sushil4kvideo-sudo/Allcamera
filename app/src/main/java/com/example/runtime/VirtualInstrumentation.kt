@@ -42,9 +42,26 @@ class VirtualInstrumentation(
     override fun newActivity(cl: ClassLoader?, className: String?, intent: Intent?): Activity {
         val runtime = VirtualRuntimeRegistry.activeRuntime
         if (runtime != null && className != null && VirtualRuntimeRegistry.isStubActivity(className)) {
-            val targetClass = intent?.getStringExtra(VirtualRuntimeRegistry.EXTRA_TARGET_ACTIVITY)
+            val requestedTarget = intent?.getStringExtra(VirtualRuntimeRegistry.EXTRA_TARGET_ACTIVITY)
                 ?: runtime.appInfo.launchActivity
-            if (!targetClass.isNullOrBlank()) {
+            val targetClass = runtime.resolveGuestActivityClass(requestedTarget)
+                ?: runtime.resolveGuestLaunchActivity()
+                ?: throw IllegalStateException(
+                    "Invalid guest Activity target '" + requestedTarget + "' for " +
+                        runtime.appInfo.packageName + ". Declared Activities=" +
+                        runtime.appInfo.declaredActivities.joinToString()
+                )
+            if (!requestedTarget.isNullOrBlank() && requestedTarget != targetClass) {
+                VirtualRuntimeRegistry.recordVerification(
+                    appContext,
+                    "guest_activity_target",
+                    CompatibilityStatus.PARTIALLY_WORKING,
+                    "Rejected non-guest Activity target '" + requestedTarget +
+                        "'; routed to declared guest Activity '" + targetClass + "'."
+                )
+            }
+            if (targetClass.isNotBlank()) {
+                intent?.putExtra(VirtualRuntimeRegistry.EXTRA_TARGET_ACTIVITY, targetClass)
                 return try {
                     val guestIntent = GuestActivityIntentMapper.toGuestIntent(
                         sourceIntent = intent,
