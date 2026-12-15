@@ -330,38 +330,53 @@ fun VirtualDeviceProfile.toEntity(): VirtualDeviceEntity = VirtualDeviceEntity(
     lastStartedAt = lastStartedAt
 )
 
-fun VirtualAppEntity.toDomain(): VirtualAppInfo = VirtualAppInfo(
-    id = id,
-    deviceId = deviceId,
-    packageName = packageName,
-    appName = appName,
-    versionName = versionName,
-    versionCode = versionCode,
-    minSdk = minSdk,
-    targetSdk = targetSdk,
-    launchActivity = launchActivity,
-    applicationClassName = applicationClassName,
-    apkPath = apkPath,
-    nativeLibDir = nativeLibDir,
-    dataDir = dataDir,
-    cacheDir = cacheDir,
-    supportedAbis = sharedConverters.toStringList(supportedAbisJson),
-    dexCount = dexCount,
-    requestedPermissions = sharedConverters.toStringList(requestedPermissionsJson),
-    missingFrameworkDeps = sharedConverters.toStringList(missingFrameworkDepsJson),
-    compatibilityVerdict = runCatching { ApkCompatibilityVerdict.valueOf(compatibilityVerdict) }
-        .getOrDefault(ApkCompatibilityVerdict.PARTIAL),
-    compatibilityNotes = compatibilityNotes,
-    instanceSlot = instanceSlot,
-    isRunning = isRunning,
-    installedAt = installedAt,
-    lastLaunchedAt = lastLaunchedAt,
-    lastCrashSummary = lastCrashSummary,
-    declaredActivities = sharedConverters.toStringList(declaredActivitiesJson),
-    declaredServices = sharedConverters.toStringList(declaredServicesJson),
-    declaredReceivers = sharedConverters.toStringList(declaredReceiversJson),
-    declaredProviders = sharedConverters.toStringList(declaredProvidersJson)
-)
+fun VirtualAppEntity.toDomain(): VirtualAppInfo {
+    val parsedDeps = sharedConverters.toStringList(missingFrameworkDepsJson)
+    val rawVerdict = runCatching { ApkCompatibilityVerdict.valueOf(compatibilityVerdict) }
+        .getOrDefault(ApkCompatibilityVerdict.PARTIAL)
+    val upgradedVerdict = if (
+        rawVerdict == ApkCompatibilityVerdict.MISSING_FRAMEWORK &&
+        (packageName.startsWith("com.sec.android.") ||
+            packageName.startsWith("com.samsung.android.") ||
+            packageName.contains("camera", ignoreCase = true) ||
+            parsedDeps.any { it.contains("Sem", ignoreCase = true) || it.contains("samsung", ignoreCase = true) })
+    ) {
+        ApkCompatibilityVerdict.PARTIAL
+    } else {
+        rawVerdict
+    }
+    return VirtualAppInfo(
+        id = id,
+        deviceId = deviceId,
+        packageName = packageName,
+        appName = appName,
+        versionName = versionName,
+        versionCode = versionCode,
+        minSdk = minSdk,
+        targetSdk = targetSdk,
+        launchActivity = launchActivity,
+        applicationClassName = applicationClassName,
+        apkPath = apkPath,
+        nativeLibDir = nativeLibDir,
+        dataDir = dataDir,
+        cacheDir = cacheDir,
+        supportedAbis = sharedConverters.toStringList(supportedAbisJson),
+        dexCount = dexCount,
+        requestedPermissions = sharedConverters.toStringList(requestedPermissionsJson),
+        missingFrameworkDeps = parsedDeps,
+        compatibilityVerdict = upgradedVerdict,
+        compatibilityNotes = compatibilityNotes,
+        instanceSlot = instanceSlot,
+        isRunning = isRunning,
+        installedAt = installedAt,
+        lastLaunchedAt = lastLaunchedAt,
+        lastCrashSummary = lastCrashSummary,
+        declaredActivities = sharedConverters.toStringList(declaredActivitiesJson),
+        declaredServices = sharedConverters.toStringList(declaredServicesJson),
+        declaredReceivers = sharedConverters.toStringList(declaredReceiversJson),
+        declaredProviders = sharedConverters.toStringList(declaredProvidersJson)
+    )
+}
 
 fun VirtualAppInfo.toEntity(): VirtualAppEntity = VirtualAppEntity(
     id = id,

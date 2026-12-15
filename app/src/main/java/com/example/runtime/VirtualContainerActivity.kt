@@ -75,6 +75,7 @@ class VirtualContainerActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        SandboxCrashBridge.registerActivity(this)
 
         val crashOnlyMsg = intent.getStringExtra(EXTRA_CRASH_ONLY_MESSAGE)
         val appName = intent.getStringExtra(EXTRA_APP_NAME) ?: "Virtual App"
@@ -107,58 +108,14 @@ class VirtualContainerActivity : ComponentActivity() {
         cacheDir.mkdirs()
 
         VirtualRuntimeRegistry.clearRecentCrash()
+        SandboxCrashBridge.clearPendingCrash(this)
 
-        val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
-        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
-            val cause = generateSequence(throwable) { it.cause }.last()
-            val recent = VirtualRuntimeRegistry.recentCrashIfAny()
-            val isSuperNotCalled = throwable.javaClass.name.endsWith("SuperNotCalledException") ||
-                cause.javaClass.name.endsWith("SuperNotCalledException") ||
-                throwable.message?.contains("SuperNotCalledException") == true
-            val effectiveMsg = if (isSuperNotCalled && recent != null) {
-                recent.message
-            } else {
-                "${cause::class.java.simpleName}: ${cause.message}\n\n${throwable.stackTraceToString().take(2400)}"
-            }
-            val effectiveAppName = if (isSuperNotCalled && recent != null) recent.appName else appName
-            val effectivePackage = if (isSuperNotCalled && recent != null) recent.packageName else packageName
-
-            if (!(isSuperNotCalled && recent != null)) {
-                runCatching {
-                    File(dataDir, "last_crash.txt").writeText(
-                        "Thread: ${thread.name}\n${throwable.stackTraceToString()}"
-                    )
-                }
-                VirtualRuntimeRegistry.recordVerification(
-                    applicationContext,
-                    "guest_activity_execution",
-                    CompatibilityStatus.UNSUPPORTED,
-                    "Uncaught crash: ${cause::class.java.simpleName}: ${cause.message}"
-                )
-            }
-            val recoveryLaunched = runCatching {
-                val crashIntent = Intent(applicationContext, VirtualContainerActivity::class.java).apply {
-                    putExtra(EXTRA_CRASH_ONLY_MESSAGE, effectiveMsg)
-                    putExtra(EXTRA_APP_NAME, effectiveAppName)
-                    putExtra(EXTRA_PACKAGE_NAME, effectivePackage)
-                    putExtra(EXTRA_DEVICE_NAME, profile.name)
-                    putExtra(EXTRA_MANUFACTURER, profile.manufacturer)
-                    putExtra(EXTRA_MODEL, profile.model)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                }
-                applicationContext.startActivity(crashIntent)
-                true
-            }.getOrDefault(false)
-
-            if (thread === android.os.Looper.getMainLooper().thread) {
-                if (recoveryLaunched) {
-                    runCatching { Thread.sleep(150) }
-                    android.os.Process.killProcess(android.os.Process.myPid())
-                } else {
-                    previousHandler?.uncaughtException(thread, throwable)
-                }
-            }
-        }
+        installSandboxUncaughtHandler(
+            fallbackAppName = appInfo?.appName ?: appName,
+            fallbackPackageName = appInfo?.packageName ?: packageName,
+            fallbackProfile = profile,
+            fallbackDataDir = dataDir
+        )
 
         // Built-in Droid Space Probe
         if (apkPath.isBlank() || packageName == "com.droidspace.probe") {
@@ -205,6 +162,18 @@ class VirtualContainerActivity : ComponentActivity() {
         )
 
         if (resolvedAppInfo.launchActivity.isNullOrBlank()) {
+            if (SandboxCrashBridge.isCameraPackage(resolvedAppInfo)) {
+                SandboxCrashBridge.launchRecoveryOrCameraBridge(
+                    caller = this,
+                    appInfo = resolvedAppInfo,
+                    profile = profile,
+                    fallbackAppName = resolvedAppInfo.appName,
+                    fallbackPackageName = resolvedAppInfo.packageName,
+                    errorText = "No MAIN/LAUNCHER Activity found in AndroidManifest.xml; bridged to Camera2."
+                )
+                finish()
+                return
+            }
             showDiagnosticOrCrashScreen(
                 appName = resolvedAppInfo.appName,
                 packageName = resolvedAppInfo.packageName,
@@ -227,6 +196,18 @@ class VirtualContainerActivity : ComponentActivity() {
                     val detail = "ActivityThread hook blocked: $hookFailure"
                     runCatching {
                         File(dataDir, "last_crash.txt").writeText(detail)
+                    }
+                    if (SandboxCrashBridge.isCameraFallbackEligible(resolvedAppInfo, detail)) {
+                        SandboxCrashBridge.launchRecoveryOrCameraBridge(
+                            caller = this,
+                            appInfo = resolvedAppInfo,
+                            profile = profile,
+                            fallbackAppName = resolvedAppInfo.appName,
+                            fallbackPackageName = resolvedAppInfo.packageName,
+                            errorText = detail
+                        )
+                        finish()
+                        return@post
                     }
                     VirtualRuntimeRegistry.recordVerification(
                         applicationContext,
@@ -253,27 +234,118 @@ class VirtualContainerActivity : ComponentActivity() {
                 finish()
             } catch (t: Throwable) {
                 val cause = generateSequence(t) { it.cause }.last()
-                val crashMsg = "${cause::class.java.simpleName}: ${cause.message}"
+                val crashMsg = "${cause::class.java.simpleName}: ${cause.message}\n\n${t.stackTraceToString().take(2400)}"
                 runCatching {
                     File(dataDir, "last_crash.txt").writeText(t.stackTraceToString())
+                }
+                if (SandboxCrashBridge.isCameraFallbackEligible(resolvedAppInfo, crashMsg)) {
+                    SandboxCrashBridge.launchRecoveryOrCameraBridge(
+                        caller = this,
+                        appInfo = resolvedAppInfo,
+                        profile = profile,
+                        fallbackAppName = resolvedAppInfo.appName,
+                        fallbackPackageName = resolvedAppInfo.packageName,
+                        errorText = crashMsg
+                    )
+                    finish()
+                    return@post
                 }
                 VirtualRuntimeRegistry.recordVerification(
                     applicationContext,
                     "guest_activity_execution",
                     CompatibilityStatus.UNSUPPORTED,
-                    "Launch failed for ${resolvedAppInfo.packageName}: $crashMsg"
+                    "Launch failed for ${resolvedAppInfo.packageName}: ${cause::class.java.simpleName}"
                 )
                 showDiagnosticOrCrashScreen(
                     appName = resolvedAppInfo.appName,
                     packageName = resolvedAppInfo.packageName,
                     profile = profile,
                     isProbe = false,
-                    errorText = "$crashMsg\n\n${t.stackTraceToString().take(2400)}",
+                    errorText = crashMsg,
                     traces = listOf(
                         "Package: ${resolvedAppInfo.packageName}",
-                        "Error: $crashMsg"
+                        "Error: ${cause::class.java.simpleName}: ${cause.message}"
                     )
                 )
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        SandboxCrashBridge.unregisterActivity(this)
+        super.onDestroy()
+    }
+
+    private fun installSandboxUncaughtHandler(
+        fallbackAppName: String,
+        fallbackPackageName: String,
+        fallbackProfile: VirtualDeviceProfile,
+        fallbackDataDir: File
+    ) {
+        val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            val liveRuntime = VirtualRuntimeRegistry.activeRuntime
+            val effectiveAppInfo = liveRuntime?.appInfo
+            val effectiveProfile = liveRuntime?.profile ?: fallbackProfile
+            val effectiveAppName = effectiveAppInfo?.appName ?: fallbackAppName
+            val effectivePackage = effectiveAppInfo?.packageName ?: fallbackPackageName
+            val targetDataDir = liveRuntime?.dataDir ?: fallbackDataDir
+
+            val cause = generateSequence(throwable) { it.cause }.last()
+            val recent = VirtualRuntimeRegistry.recentCrashIfAny()
+            val isSuperNotCalled = throwable.javaClass.name.endsWith("SuperNotCalledException") ||
+                cause.javaClass.name.endsWith("SuperNotCalledException") ||
+                throwable.message?.contains("SuperNotCalledException") == true
+
+            val effectiveMsg = if (isSuperNotCalled && recent != null) {
+                recent.message
+            } else {
+                "${cause::class.java.simpleName}: ${cause.message}\n\n${throwable.stackTraceToString().take(2400)}"
+            }
+
+            if (!(isSuperNotCalled && recent != null)) {
+                runCatching {
+                    File(targetDataDir, "last_crash.txt").writeText(
+                        "Thread: ${thread.name}\n${throwable.stackTraceToString()}"
+                    )
+                }
+                VirtualRuntimeRegistry.recordVerification(
+                    applicationContext,
+                    "guest_activity_execution",
+                    CompatibilityStatus.UNSUPPORTED,
+                    "Uncaught crash: ${cause::class.java.simpleName}: ${cause.message}"
+                )
+            }
+
+            // Persist state synchronously so even if Android ATM restarts :sandbox, StubActivity never shows white screen
+            SandboxCrashBridge.savePendingCrash(
+                context = applicationContext,
+                appInfo = effectiveAppInfo,
+                profile = effectiveProfile,
+                packageName = effectivePackage,
+                appName = effectiveAppName,
+                errorText = effectiveMsg
+            )
+
+            // Launch from visible foreground Activity when available to avoid Android 14-16 BAL blocks
+            val caller: Context = SandboxCrashBridge.topResumedOrActiveActivity() ?: applicationContext
+            val recoveryLaunched = SandboxCrashBridge.launchRecoveryOrCameraBridge(
+                caller = caller,
+                appInfo = effectiveAppInfo,
+                profile = effectiveProfile,
+                fallbackAppName = effectiveAppName,
+                fallbackPackageName = effectivePackage,
+                errorText = effectiveMsg
+            )
+            SandboxCrashBridge.finishAllActiveActivities()
+
+            if (thread === android.os.Looper.getMainLooper().thread) {
+                if (recoveryLaunched) {
+                    runCatching { Thread.sleep(100) }
+                    android.os.Process.killProcess(android.os.Process.myPid())
+                } else {
+                    previousHandler?.uncaughtException(thread, throwable)
+                }
             }
         }
     }
@@ -539,4 +611,3 @@ private fun SandboxDiagnosticScreen(
         }
     }
 }
-

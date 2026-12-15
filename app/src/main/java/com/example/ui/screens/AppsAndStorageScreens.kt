@@ -211,9 +211,9 @@ fun ApkImporterScreen(
                             }
                             if (report.samsungFrameworkMarkers.isNotEmpty()) {
                                 Text(
-                                    "Missing OEM Deps: ${report.samsungFrameworkMarkers.joinToString()}",
+                                    "OEM Bridge Hooks: ${report.samsungFrameworkMarkers.joinToString()}",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.error
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
 

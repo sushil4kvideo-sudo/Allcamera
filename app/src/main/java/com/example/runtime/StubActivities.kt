@@ -1,8 +1,10 @@
 package com.example.runtime
 
 import android.app.Activity
+import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.graphics.drawable.ColorDrawable
 import android.os.Bundle
 import android.view.ContextThemeWrapper
 import com.example.core.model.CompatibilityStatus
@@ -12,38 +14,53 @@ import com.example.core.model.CompatibilityStatus
  *
  * When VirtualInstrumentation hooks ActivityThread.mInstrumentation (primary mode),
  * these classes are swapped directly for the guest's real Activity class at instantiation.
- * If an OEM blocks mInstrumentation reflection, BaseStubActivity automatically acts as a
- * HostDelegatedActivity shell, forwarding Window, Context, Resources, and lifecycle callbacks
- * directly to the guest Activity instance.
+ * If an OEM blocks mInstrumentation reflection, BaseStubActivity acts as a Delegated Stub Shell
+ * with automatic crash containment and zero-white-screen guarantees.
  */
 open class BaseStubActivity : Activity() {
 
     private var delegatedGuest: Activity? = null
+    private var activeRuntimeRef: LoadedGuestRuntime? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        window?.setBackgroundDrawable(ColorDrawable(0xFFFAF6F0.toInt()))
         super.onCreate(savedInstanceState)
+        SandboxCrashBridge.registerActivity(this)
 
         val runtime = VirtualRuntimeRegistry.activeRuntime
         val crashMsg = intent?.getStringExtra(VirtualContainerActivity.EXTRA_CRASH_ONLY_MESSAGE)
         if (!crashMsg.isNullOrBlank()) {
-            val errIntent = Intent(this, VirtualContainerActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                putExtra(VirtualContainerActivity.EXTRA_CRASH_ONLY_MESSAGE, crashMsg)
-                putExtra(VirtualContainerActivity.EXTRA_APP_NAME, runtime?.appInfo?.appName ?: "Virtual App")
-                putExtra(VirtualContainerActivity.EXTRA_PACKAGE_NAME, runtime?.appInfo?.packageName ?: "com.droidspace.probe")
-            }
-            startActivity(errIntent)
+            SandboxCrashBridge.launchRecoveryOrCameraBridge(
+                caller = this,
+                appInfo = runtime?.appInfo,
+                profile = runtime?.profile,
+                fallbackAppName = runtime?.appInfo?.appName ?: "Virtual App",
+                fallbackPackageName = runtime?.appInfo?.packageName ?: "com.droidspace.probe",
+                errorText = crashMsg
+            )
             finish()
             return
         }
 
         if (runtime == null) {
-            finish()
+            // Check if Android OS respawned StubActivity after a :sandbox crash/kill
+            val pending = SandboxCrashBridge.consumePendingCrash(this)
+            if (pending != null) {
+                SandboxCrashBridge.launchRecoveryOrCameraBridge(
+                    caller = this,
+                    appInfo = null,
+                    profile = null,
+                    fallbackAppName = pending.appName,
+                    fallbackPackageName = pending.packageName,
+                    errorText = pending.message
+                )
+            }
+            finishAndRemoveTask()
             return
         }
 
-        // If Android created the StubActivity directly (Instrumentation hook unavailable),
-        // delegate Window & lifecycle to the real guest Activity class.
+        activeRuntimeRef = runtime
+
         val targetClass = intent?.getStringExtra(VirtualRuntimeRegistry.EXTRA_TARGET_ACTIVITY)
             ?: runtime.appInfo.launchActivity
 
@@ -78,46 +95,74 @@ open class BaseStubActivity : Activity() {
                 "Guest UI rendered inside StubActivity Window."
             )
         } catch (t: Throwable) {
-            val cause = t.cause ?: t
-            VirtualRuntimeRegistry.recordVerification(
-                applicationContext,
-                "guest_activity_execution",
-                CompatibilityStatus.UNSUPPORTED,
-                "Guest Activity failed (${cause::class.java.simpleName}: ${cause.message})"
-            )
-            val errIntent = Intent(this, VirtualContainerActivity::class.java).apply {
-                putExtra(VirtualContainerActivity.EXTRA_CRASH_ONLY_MESSAGE, "${cause::class.java.simpleName}: ${cause.message}\n\n${cause.stackTraceToString()}")
-                putExtra(VirtualContainerActivity.EXTRA_APP_NAME, runtime.appInfo.appName)
-                putExtra(VirtualContainerActivity.EXTRA_PACKAGE_NAME, runtime.appInfo.packageName)
-            }
-            startActivity(errIntent)
-            finish()
+            handleDelegatedCrash(runtime, t)
         }
     }
 
     override fun onStart() {
         super.onStart()
-        invokeLifecycle("onStart")
+        invokeLifecycleSafely("onStart")
     }
 
     override fun onResume() {
         super.onResume()
-        invokeLifecycle("onResume")
+        invokeLifecycleSafely("onResume")
+    }
+
+    override fun onPostCreate(savedInstanceState: Bundle?) {
+        super.onPostCreate(savedInstanceState)
+        val guest = delegatedGuest ?: return
+        val runtime = activeRuntimeRef ?: return
+        try {
+            val m = Activity::class.java.getDeclaredMethod("onPostCreate", Bundle::class.java)
+            m.isAccessible = true
+            m.invoke(guest, savedInstanceState)
+        } catch (t: Throwable) {
+            handleDelegatedCrash(runtime, t)
+        }
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        val guest = delegatedGuest ?: return
+        val runtime = activeRuntimeRef ?: return
+        try {
+            guest.onAttachedToWindow()
+        } catch (t: Throwable) {
+            handleDelegatedCrash(runtime, t)
+        }
     }
 
     override fun onPause() {
-        invokeLifecycle("onPause")
+        runCatching {
+            val guest = delegatedGuest ?: return@runCatching
+            val m = Activity::class.java.getDeclaredMethod("onPause")
+            m.isAccessible = true
+            m.invoke(guest)
+        }
         super.onPause()
     }
 
     override fun onStop() {
-        invokeLifecycle("onStop")
+        runCatching {
+            val guest = delegatedGuest ?: return@runCatching
+            val m = Activity::class.java.getDeclaredMethod("onStop")
+            m.isAccessible = true
+            m.invoke(guest)
+        }
         super.onStop()
     }
 
     override fun onDestroy() {
-        invokeLifecycle("onDestroy")
+        SandboxCrashBridge.unregisterActivity(this)
+        runCatching {
+            val guest = delegatedGuest ?: return@runCatching
+            val m = Activity::class.java.getDeclaredMethod("onDestroy")
+            m.isAccessible = true
+            m.invoke(guest)
+        }
         delegatedGuest = null
+        activeRuntimeRef = null
         super.onDestroy()
     }
 
@@ -135,13 +180,49 @@ open class BaseStubActivity : Activity() {
         super.onBackPressed()
     }
 
-    private fun invokeLifecycle(name: String) {
+    private fun invokeLifecycleSafely(name: String) {
         val guest = delegatedGuest ?: return
-        runCatching {
+        val runtime = activeRuntimeRef ?: return
+        try {
             val m = Activity::class.java.getDeclaredMethod(name)
             m.isAccessible = true
             m.invoke(guest)
+        } catch (t: Throwable) {
+            handleDelegatedCrash(runtime, t)
         }
+    }
+
+    private fun handleDelegatedCrash(runtime: LoadedGuestRuntime, t: Throwable) {
+        val cause = generateSequence(t) { it.cause }.last()
+        val msg = "${cause::class.java.simpleName}: ${cause.message}\n\n${cause.stackTraceToString()}"
+        VirtualRuntimeRegistry.recordRecentCrash(runtime.appInfo.packageName, runtime.appInfo.appName, msg)
+        runCatching {
+            java.io.File(runtime.dataDir, "last_crash.txt").writeText(msg)
+        }
+        SandboxCrashBridge.savePendingCrash(
+            context = this,
+            appInfo = runtime.appInfo,
+            profile = runtime.profile,
+            packageName = runtime.appInfo.packageName,
+            appName = runtime.appInfo.appName,
+            errorText = msg
+        )
+        VirtualRuntimeRegistry.recordVerification(
+            applicationContext,
+            "guest_activity_execution",
+            CompatibilityStatus.UNSUPPORTED,
+            "Guest Activity failed (${cause::class.java.simpleName}: ${cause.message})"
+        )
+        delegatedGuest = null
+        SandboxCrashBridge.launchRecoveryOrCameraBridge(
+            caller = this,
+            appInfo = runtime.appInfo,
+            profile = runtime.profile,
+            fallbackAppName = runtime.appInfo.appName,
+            fallbackPackageName = runtime.appInfo.packageName,
+            errorText = msg
+        )
+        finish()
     }
 
     private fun attachHostStateToGuest(
@@ -178,6 +259,8 @@ open class BaseStubActivity : Activity() {
         }
         runCatching {
             guest.setTheme(runtime.resolveActivityTheme(guest.javaClass.name))
+        }.onFailure {
+            runCatching { guest.setTheme(android.R.style.Theme_DeviceDefault_Light_NoActionBar) }
         }
         val fieldsToCopy = listOf("mWindow", "mWindowManager", "mMainThread", "mUiThread", "mToken", "mComponent", "mIntent")
         fieldsToCopy.forEach { fieldName ->

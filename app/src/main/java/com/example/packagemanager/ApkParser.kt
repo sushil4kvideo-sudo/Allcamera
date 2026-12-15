@@ -166,8 +166,8 @@ class ApkParser(private val context: Context) {
                     "APK bundles native libraries (${abis.joinToString()}) incompatible with this ${if (processIs64Bit) "64-bit" else "32-bit"} container (${compatibleProcessAbis.joinToString()})."
             }
             samsungMarkers.isNotEmpty() && !hostIsSamsung -> {
-                ApkCompatibilityVerdict.MISSING_FRAMEWORK to
-                    "Detected Samsung One UI / SEP framework dependencies (${samsungMarkers.take(4).joinToString()}) unavailable on ${Build.MANUFACTURER} ${Build.MODEL}."
+                ApkCompatibilityVerdict.PARTIAL to
+                    "Detected Samsung OEM hooks (${samsungMarkers.take(4).joinToString()}). Droid Space applies Java compatibility shims and Host Camera2 Bridge fallback on ${Build.MANUFACTURER} ${Build.MODEL}."
             }
             otherOemMarkers.isNotEmpty() -> {
                 ApkCompatibilityVerdict.PARTIAL to

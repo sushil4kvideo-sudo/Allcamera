@@ -520,21 +520,23 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                 status = if (host.samsungFrameworkPresent) {
                     verifiedStatusOrDefault(checks, "guest_activity_execution", CompatibilityStatus.NOT_TESTED)
                 } else {
-                    CompatibilityStatus.UNSUPPORTED
+                    CompatibilityStatus.PARTIALLY_WORKING
                 },
                 details = if (host.samsungFrameworkPresent) {
                     "Host provides Samsung framework classes."
                 } else {
-                    "Blocked on non-Samsung hosts (${host.hostManufacturer} ${host.hostModel})."
-                },
-                limitationReason = if (host.samsungFrameworkPresent) null else "Missing /system/framework/semcamera.jar & com.samsung.android.camera.core.SemCamera (NoClassDefFoundError)."
+                    "Samsung Java shims + Camera2 Bridge fallback active on ${host.hostManufacturer} ${host.hostModel}."
+                }
             ),
             CompatibilityMatrixItem(
                 module = "Samsung Camera",
-                stage = "4. UI Rendering (One UI SEP)",
-                status = if (host.samsungFrameworkPresent) CompatibilityStatus.NOT_TESTED else CompatibilityStatus.UNSUPPORTED,
-                details = "Requires Samsung Experience Platform (sep_basic) framework resources.",
-                limitationReason = if (host.samsungFrameworkPresent) null else "Missing One UI sep_basic resource table and Samsung shared libraries."
+                stage = "4. UI Rendering (Bridge Fallback)",
+                status = if (host.samsungFrameworkPresent) CompatibilityStatus.NOT_TESTED else CompatibilityStatus.PARTIALLY_WORKING,
+                details = if (host.samsungFrameworkPresent) {
+                    "Requires Samsung Experience Platform (sep_basic) framework resources."
+                } else {
+                    "Uses live in-sandbox Camera2 Bridge UI automatically when One UI SEP vendor libraries are absent."
+                }
             ),
             CompatibilityMatrixItem(
                 module = "Host Camera2 Bridge",

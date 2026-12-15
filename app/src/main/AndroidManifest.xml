@@ -39,6 +39,16 @@
         <!-- Isolated Sandbox Process Activity for Virtual Guest APK Execution & Crash Containment -->
         <activity
             android:name=".runtime.VirtualContainerActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|density"
+            android:exported="false"
+            android:label="@string/sandbox_process_label"
+            android:process=":sandbox"
+            android:theme="@style/Theme.DroidSpace.Sandbox" />
+
+        <!-- In-Sandbox Camera2 Bridge Fallback Activity for Vendor OEM Camera APKs -->
+        <activity
+            android:name=".runtime.SandboxCameraBridgeActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|density"
             android:exported="false"
             android:label="@string/sandbox_process_label"
             android:process=":sandbox"
@@ -47,22 +57,30 @@
         <!-- Pre-declared Stub Activities (BlackBox/VirtualApp style) for guest multi-activity routing -->
         <activity
             android:name=".runtime.StubActivityP0"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|density"
             android:exported="false"
-            android:process=":sandbox" />
+            android:process=":sandbox"
+            android:theme="@style/Theme.DroidSpace.Sandbox" />
         <activity
             android:name=".runtime.StubActivityP1"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|density"
             android:exported="false"
-            android:process=":sandbox" />
+            android:process=":sandbox"
+            android:theme="@style/Theme.DroidSpace.Sandbox" />
         <activity
             android:name=".runtime.StubActivitySingleTop"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|density"
             android:exported="false"
             android:launchMode="singleTop"
-            android:process=":sandbox" />
+            android:process=":sandbox"
+            android:theme="@style/Theme.DroidSpace.Sandbox" />
         <activity
             android:name=".runtime.StubActivitySingleTask"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|density"
             android:exported="false"
             android:launchMode="singleTask"
-            android:process=":sandbox" />
+            android:process=":sandbox"
+            android:theme="@style/Theme.DroidSpace.Sandbox" />
 
         <!-- Pre-declared Stub Service & Provider Proxy inside :sandbox -->
         <service

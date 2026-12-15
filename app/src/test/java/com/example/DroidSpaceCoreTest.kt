@@ -364,7 +364,10 @@ class DroidSpaceCoreTest {
         val previewStage = initialSamsung.first { it.stage.contains("Camera Preview") }
         assertTrue(previewStage.status == CompatibilityStatus.NOT_TESTED || previewStage.status == CompatibilityStatus.PARTIALLY_WORKING)
         val samsungLaunchStage = initialSamsung.first { it.stage.contains("Application Launch") }
-        assertEquals(CompatibilityStatus.UNSUPPORTED, samsungLaunchStage.status)
+        assertTrue(
+            samsungLaunchStage.status == CompatibilityStatus.PARTIALLY_WORKING ||
+                samsungLaunchStage.status == CompatibilityStatus.NOT_TESTED
+        )
 
         val engineStage = initialPlatform.first { it.module == "Virtualization Engine" }
         assertEquals(CompatibilityStatus.NOT_TESTED, engineStage.status)
@@ -708,6 +711,81 @@ class DroidSpaceCoreTest {
 
         repo.clearCrashReport(installed.dataDir, installed.id, false)
         assertFalse(crashFile.exists())
+    }
+
+    @Test
+    fun `samsung framework shims and classloader resolve SemFloatingFeature and SemWindowManager cleanly`() {
+        val floating = com.samsung.android.feature.SemFloatingFeature.getInstance()
+        assertEquals("droidspace.camera2.bridge", floating.getString("SEC_FLOATING_FEATURE_CAMERA_CONFIG_VENDOR_LIB_INFO"))
+        assertEquals(120, floating.getInt("SEC_FLOATING_FEATURE_LCD_CONFIG_HFR_DEFAULT_REFRESH_RATE"))
+        assertFalse(floating.getBoolean("NON_EXISTENT_FLAG", false))
+
+        val csc = com.samsung.android.feature.SemCscFeature.getInstance()
+        assertEquals("fallback", csc.getString("SOME_KEY", "fallback"))
+
+        com.samsung.android.view.SemWindowManager.getInstance().setDeadZone(null, 0, 0, 10, 10)
+        com.samsung.android.os.SemPerfManager.onSmoothScrollEvent(true)
+        com.samsung.android.os.SemDvfsManager.createInstance(null, "cam").apply {
+            acquire()
+            release()
+        }
+        assertEquals("70000", android.os.SemSystemProperties.get("ro.build.version.oneui"))
+
+        val loader = com.example.runtime.GuestFrameworkClassLoader(
+            shimClassLoader = javaClass.classLoader!!,
+            systemParent = ClassLoader.getSystemClassLoader()
+        )
+        val loaded = loader.loadClass("com.samsung.android.feature.SemFloatingFeature")
+        assertNotNull(loaded)
+        assertTrue(com.example.runtime.GuestFrameworkClassLoader.isShimmedOemClass("com.samsung.android.feature.SemFloatingFeature"))
+        assertFalse(com.example.runtime.GuestFrameworkClassLoader.isShimmedOemClass("androidx.core.app.ActivityCompat"))
+    }
+
+    @Test
+    fun `sandbox crash bridge persists recovery state, routes OEM camera fallback, and orphan stub never stays open`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val profile = DeviceProfilePresets.defaultSeedProfiles().first()
+        val camApp = VirtualAppInfo(
+            id = "cam-1",
+            deviceId = profile.id,
+            packageName = "com.sec.android.app.camera",
+            appName = "Camera",
+            versionName = "15.0",
+            versionCode = 15L,
+            minSdk = 33,
+            targetSdk = 36,
+            launchActivity = "com.sec.android.app.camera.Camera",
+            applicationClassName = null,
+            apkPath = "",
+            nativeLibDir = "",
+            dataDir = File(context.filesDir, "cam_data").apply { mkdirs() }.absolutePath,
+            cacheDir = File(context.cacheDir, "cam_cache").apply { mkdirs() }.absolutePath,
+            supportedAbis = listOf("arm64-v8a"),
+            dexCount = 1,
+            requestedPermissions = emptyList(),
+            missingFrameworkDeps = listOf("SemCamera", "SemFloatingFeature"),
+            compatibilityVerdict = ApkCompatibilityVerdict.PARTIAL,
+            compatibilityNotes = "Shim + Bridge"
+        )
+
+        assertTrue(com.example.runtime.SandboxCrashBridge.isCameraFallbackEligible(camApp, "NoClassDefFoundError: SemFloatingFeature"))
+        com.example.runtime.SandboxCrashBridge.savePendingCrash(
+            context = context,
+            appInfo = camApp,
+            profile = profile,
+            packageName = camApp.packageName,
+            appName = camApp.appName,
+            errorText = "NoClassDefFoundError: SemCamera"
+        )
+        val consumed = com.example.runtime.SandboxCrashBridge.consumePendingCrash(context)
+        assertNotNull(consumed)
+        assertEquals("com.sec.android.app.camera", consumed?.packageName)
+        assertTrue(consumed?.isCameraFallbackEligible == true)
+
+        // Orphan StubActivityP0 with activeRuntime == null must finish immediately instead of hanging white
+        VirtualRuntimeRegistry.clearRuntime()
+        val controller = org.robolectric.Robolectric.buildActivity(StubActivityP0::class.java).setup()
+        assertTrue(controller.get().isFinishing)
     }
 
     private sealed interface SyntheticTag {

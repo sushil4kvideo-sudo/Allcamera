@@ -47,7 +47,7 @@ data class LoadedGuestRuntime(
         if (actTheme != 0) return actTheme
         val appTheme = guestApplicationInfo?.theme ?: 0
         if (appTheme != 0) return appTheme
-        return android.R.style.Theme_DeviceDefault
+        return android.R.style.Theme_DeviceDefault_Light_NoActionBar
     }
 }
 
@@ -112,6 +112,16 @@ object VirtualRuntimeRegistry {
 
     fun isStubActivity(className: String): Boolean = className in stubClassNames
 
+    fun belongsToGuestRuntime(activity: android.app.Activity?, runtime: LoadedGuestRuntime?): Boolean {
+        if (activity == null || runtime == null) return false
+        if (activity is BaseStubActivity || activity is VirtualContainerActivity || activity is SandboxCameraBridgeActivity) {
+            return false
+        }
+        return activity.javaClass.classLoader === runtime.dexClassLoader ||
+            activity.javaClass.name in runtime.appInfo.declaredActivities ||
+            activity.javaClass.name.startsWith(runtime.appInfo.packageName)
+    }
+
     fun loadPackage(
         hostContext: Context,
         profile: VirtualDeviceProfile,
@@ -153,12 +163,17 @@ object VirtualRuntimeRegistry {
 
         val dexPath = (listOf(apkFile) + splitApks).joinToString(File.pathSeparator) { it.absolutePath }
 
-        // Use system/boot ClassLoader parent so guest Kotlin/AndroidX classes never collide with host APK!
+        // Wrap system ClassLoader with GuestFrameworkClassLoader so only allowlisted OEM shims
+        // resolve from Droid Space without ever colliding with guest AndroidX/Kotlin classes.
+        val frameworkParent = GuestFrameworkClassLoader(
+            shimClassLoader = VirtualRuntimeRegistry::class.java.classLoader ?: ClassLoader.getSystemClassLoader(),
+            systemParent = ClassLoader.getSystemClassLoader()
+        )
         val dexClassLoader = DexClassLoader(
             dexPath,
             optDir.absolutePath,
             appInfo.nativeLibDir.takeIf { File(it).exists() },
-            ClassLoader.getSystemClassLoader()
+            frameworkParent
         )
 
         val pkgFlags = PackageManager.GET_ACTIVITIES or
