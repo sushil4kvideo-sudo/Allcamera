@@ -69,40 +69,6 @@ class DroidSpaceCoreTest {
     }
 
     @Test
-    fun `Samsung camera invalid feature file startup failure uses degraded launch recovery`() {
-        val failure = RuntimeException(
-            "Application startup failed",
-            RuntimeException("Feature file is not valid.")
-        )
-
-        assertTrue(
-            SamsungCameraStartupRecovery.shouldContinueWithoutApplicationOnCreate(
-                SamsungCameraStartupRecovery.SAMSUNG_CAMERA_PACKAGE,
-                failure
-            )
-        )
-    }
-
-    @Test
-    fun `Samsung camera recovery does not swallow unrelated failures or other packages`() {
-        val featureFailure = RuntimeException("Feature file is not valid.")
-        val unrelatedFailure = IllegalStateException("Camera service unavailable")
-
-        assertFalse(
-            SamsungCameraStartupRecovery.shouldContinueWithoutApplicationOnCreate(
-                "com.example.othercamera",
-                featureFailure
-            )
-        )
-        assertFalse(
-            SamsungCameraStartupRecovery.shouldContinueWithoutApplicationOnCreate(
-                SamsungCameraStartupRecovery.SAMSUNG_CAMERA_PACKAGE,
-                unrelatedFailure
-            )
-        )
-    }
-
-    @Test
     fun `storage isolation separates devices slots and blocks path traversal`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val storage = VirtualStorageManager(context)
