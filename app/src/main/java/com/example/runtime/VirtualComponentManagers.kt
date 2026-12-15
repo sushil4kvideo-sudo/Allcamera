@@ -181,9 +181,24 @@ object VirtualContentProviderHost {
         return provider.query(forwardedUri, projection, selection, selectionArgs, sortOrder)
     }
 
+    fun getType(uri: Uri): String? {
+        val (provider, forwardedUri) = resolveProvider(uri) ?: return null
+        return provider.getType(forwardedUri)
+    }
+
     fun insert(uri: Uri, values: ContentValues?): Uri? {
         val (provider, forwardedUri) = resolveProvider(uri) ?: return null
         return provider.insert(forwardedUri, values)
+    }
+
+    fun delete(uri: Uri, selection: String?, selectionArgs: Array<String>?): Int {
+        val (provider, forwardedUri) = resolveProvider(uri) ?: return 0
+        return provider.delete(forwardedUri, selection, selectionArgs)
+    }
+
+    fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<String>?): Int {
+        val (provider, forwardedUri) = resolveProvider(uri) ?: return 0
+        return provider.update(forwardedUri, values, selection, selectionArgs)
     }
 
     private fun resolveProvider(uri: Uri): Pair<ContentProvider, Uri>? {
@@ -222,8 +237,10 @@ class DroidSpaceProviderProxy : ContentProvider() {
     override fun onCreate(): Boolean = true
     override fun query(uri: Uri, projection: Array<String>?, selection: String?, selectionArgs: Array<String>?, sortOrder: String?): Cursor? =
         VirtualContentProviderHost.query(uri, projection, selection, selectionArgs, sortOrder)
-    override fun getType(uri: Uri): String? = null
+    override fun getType(uri: Uri): String? = VirtualContentProviderHost.getType(uri)
     override fun insert(uri: Uri, values: ContentValues?): Uri? = VirtualContentProviderHost.insert(uri, values)
-    override fun delete(uri: Uri, selection: String?, selectionArgs: Array<String>?): Int = 0
-    override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<String>?): Int = 0
+    override fun delete(uri: Uri, selection: String?, selectionArgs: Array<String>?): Int =
+        VirtualContentProviderHost.delete(uri, selection, selectionArgs)
+    override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<String>?): Int =
+        VirtualContentProviderHost.update(uri, values, selection, selectionArgs)
 }

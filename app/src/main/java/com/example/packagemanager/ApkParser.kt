@@ -21,16 +21,24 @@ class ApkParser(private val context: Context) {
 
     fun inspectUri(uri: Uri): ApkInspectionReport {
         val displayName = resolveDisplayName(uri) ?: "imported_app.apk"
+        // Clean up stale staging files older than 10 minutes
+        val cutoff = System.currentTimeMillis() - 10 * 60 * 1000L
+        context.cacheDir.listFiles { f ->
+            f.isFile && f.name.startsWith("inspect_") && f.name.endsWith(".apk") && f.lastModified() < cutoff
+        }?.forEach { it.delete() }
+
         val stagingFile = File(context.cacheDir, "inspect_${System.currentTimeMillis()}.apk")
-        try {
+        return try {
             context.contentResolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(stagingFile).use { output ->
                     input.copyTo(output)
                 }
             } ?: error("Unable to open selected APK stream.")
-            return inspectFile(stagingFile, uri.toString(), displayName)
-        } finally {
+            inspectFile(stagingFile, uri.toString(), displayName)
+                .copy(stagedApkPath = stagingFile.absolutePath)
+        } catch (t: Throwable) {
             stagingFile.delete()
+            throw t
         }
     }
 
@@ -69,7 +77,7 @@ class ApkParser(private val context: Context) {
                     }
                     name == "AndroidManifest.xml" -> {
                         zip.getInputStream(entry).use { stream ->
-                            val bytes = stream.readNBytesCompat(2 * 1024 * 1024)
+                            val bytes = stream.readNBytesCompat(8 * 1024 * 1024)
                             manifestSummary = BinaryXmlManifestParser.parse(bytes)
                             scanBytesForMarkers(bytes, samsungMarkers, otherOemMarkers)
                         }
@@ -107,8 +115,9 @@ class ApkParser(private val context: Context) {
         val packageName = pkgInfo?.packageName ?: manifestSummary?.packageName
             ?: error("Invalid APK archive: missing AndroidManifest package name.")
 
-        val appName = pkgInfo?.applicationInfo?.loadLabel(pm)?.toString()?.takeIf { it.isNotBlank() }
-            ?: packageName
+        val appName = runCatching {
+            pkgInfo?.applicationInfo?.loadLabel(pm)?.toString()?.takeIf { it.isNotBlank() }
+        }.getOrNull() ?: packageName
         val versionName = pkgInfo?.versionName ?: "1.0"
         val versionCode = if (pkgInfo != null) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pkgInfo.longVersionCode
@@ -138,18 +147,23 @@ class ApkParser(private val context: Context) {
             samsungMarkers.add("package:$packageName")
         }
 
+        val processIs64Bit = runCatching { android.os.Process.is64Bit() }.getOrDefault(true)
+        val compatibleProcessAbis = if (processIs64Bit) {
+            Build.SUPPORTED_64_BIT_ABIS.toList().ifEmpty { Build.SUPPORTED_ABIS.toList() }
+        } else {
+            Build.SUPPORTED_32_BIT_ABIS.toList().ifEmpty { Build.SUPPORTED_ABIS.toList() }
+        }
+        val hasCompatibleNativeAbi = abis.isEmpty() || abis.any { it in compatibleProcessAbis }
         val hasArm64Libs = abis.isEmpty() || abis.contains("arm64-v8a")
         val hasArm32OnlyLibs = abis.isNotEmpty() && !abis.contains("arm64-v8a") &&
             (abis.contains("armeabi-v7a") || abis.contains("armeabi"))
 
         val hostIsSamsung = Build.MANUFACTURER.equals("samsung", ignoreCase = true)
-        val hostIs64BitOnly = Build.SUPPORTED_ABIS.isNotEmpty() &&
-            Build.SUPPORTED_ABIS.none { it.contains("armeabi") }
 
         val (verdict, reason) = when {
-            hasArm32OnlyLibs && hostIs64BitOnly -> {
+            !hasCompatibleNativeAbi -> {
                 ApkCompatibilityVerdict.ABI_MISMATCH to
-                    "APK bundles only 32-bit native libraries (${abis.joinToString()}), unsupported on 64-bit-only ARM64 hosts."
+                    "APK bundles native libraries (${abis.joinToString()}) incompatible with this ${if (processIs64Bit) "64-bit" else "32-bit"} container (${compatibleProcessAbis.joinToString()})."
             }
             samsungMarkers.isNotEmpty() && !hostIsSamsung -> {
                 ApkCompatibilityVerdict.MISSING_FRAMEWORK to

@@ -275,6 +275,13 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun clearPendingApk() {
+        val stagedPath = _pendingApkInspection.value?.second?.stagedApkPath
+        if (!stagedPath.isNullOrBlank()) {
+            val appCache = getApplication<Application>().cacheDir.absolutePath
+            if (stagedPath.startsWith(appCache)) {
+                runCatching { java.io.File(stagedPath).delete() }
+            }
+        }
         _pendingApkInspection.value = null
     }
 
@@ -311,12 +318,20 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                 return@launch
             }
             val uri = Uri.fromFile(file)
-            repo.inspectApk(uri).onSuccess { report ->
-                repo.installApkToDevice(profile, uri, report).onSuccess { cloned ->
-                    _storageUsageMap.value = repo.computeStorageUsage(devices.value)
-                    _statusBanner.value = "Created instance Slot ${cloned.instanceSlot} for ${cloned.appName}"
+            repo.inspectApk(uri)
+                .onSuccess { report ->
+                    repo.installApkToDevice(profile, uri, report)
+                        .onSuccess { cloned ->
+                            _storageUsageMap.value = repo.computeStorageUsage(devices.value)
+                            _statusBanner.value = "Created instance Slot ${cloned.instanceSlot} for ${cloned.appName}"
+                        }
+                        .onFailure { err ->
+                            _statusBanner.value = "Clone install failed: ${err.message}"
+                        }
                 }
-            }
+                .onFailure { err ->
+                    _statusBanner.value = "Clone inspection failed: ${err.message}"
+                }
         }
     }
 

@@ -121,7 +121,8 @@ data class ApkInspectionReport(
     val receivers: List<String> = emptyList(),
     val providers: List<String> = emptyList(),
     val activities: List<String> = emptyList(),
-    val splitCount: Int = 0
+    val splitCount: Int = 0,
+    val stagedApkPath: String? = null
 )
 
 data class VirtualStorageUsage(

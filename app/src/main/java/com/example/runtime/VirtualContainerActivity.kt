@@ -98,9 +98,11 @@ class VirtualContainerActivity : ComponentActivity() {
         dataDir.mkdirs()
         cacheDir.mkdirs()
 
-        // Install uncaught exception handler in :sandbox for clean crash reporting
+        // Install uncaught exception handler in :sandbox for clean crash reporting & recovery
         val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            val cause = throwable.cause ?: throwable
+            val crashMsg = "${cause::class.java.simpleName}: ${cause.message}\n\n${throwable.stackTraceToString().take(1200)}"
             runCatching {
                 File(dataDir, "last_crash.txt").writeText(
                     "Thread: ${thread.name}\n${throwable.stackTraceToString()}"
@@ -110,9 +112,24 @@ class VirtualContainerActivity : ComponentActivity() {
                 applicationContext,
                 "guest_activity_execution",
                 CompatibilityStatus.UNSUPPORTED,
-                "Uncaught crash: ${throwable::class.java.simpleName}: ${throwable.message}"
+                "Uncaught crash: ${cause::class.java.simpleName}: ${cause.message}"
             )
-            previousHandler?.uncaughtException(thread, throwable)
+            val recoveryLaunched = runCatching {
+                val crashIntent = Intent(applicationContext, VirtualContainerActivity::class.java).apply {
+                    putExtra(EXTRA_CRASH_ONLY_MESSAGE, crashMsg)
+                    putExtra(EXTRA_APP_NAME, appName)
+                    putExtra(EXTRA_PACKAGE_NAME, packageName)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                }
+                applicationContext.startActivity(crashIntent)
+                true
+            }.getOrDefault(false)
+
+            if (recoveryLaunched) {
+                android.os.Process.killProcess(android.os.Process.myPid())
+            } else {
+                previousHandler?.uncaughtException(thread, throwable)
+            }
         }
 
         // Built-in Droid Space Probe (explicitly labeled as Probe, not an external APK)

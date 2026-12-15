@@ -77,11 +77,26 @@ class SandboxVirtualEngine(
             targetApk.delete()
         }
 
-        context.contentResolver.openInputStream(sourceUri)?.use { input ->
-            FileOutputStream(targetApk).use { output ->
-                input.copyTo(output)
+        val stagedFile = inspection.stagedApkPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+        try {
+            if (stagedFile != null) {
+                stagedFile.inputStream().use { input ->
+                    FileOutputStream(targetApk).use { output ->
+                        input.copyTo(output)
+                    }
+                }
+            } else {
+                context.contentResolver.openInputStream(sourceUri)?.use { input ->
+                    FileOutputStream(targetApk).use { output ->
+                        input.copyTo(output)
+                    }
+                } ?: error("Failed to read APK stream during virtual installation.")
             }
-        } ?: error("Failed to read APK stream during virtual installation.")
+        } finally {
+            if (stagedFile != null && stagedFile.parentFile?.canonicalFile == context.cacheDir.canonicalFile) {
+                stagedFile.delete()
+            }
+        }
 
         require(storageManager.isWithinQuota(profile, 0L)) {
             "Storage quota (${profile.storageQuotaMb} MB) exceeded for ${profile.name}."
@@ -147,12 +162,28 @@ class SandboxVirtualEngine(
     }
 
     private fun extractNativeLibraries(apkFile: File, targetLibDir: File) {
-        val preferredAbi = if (Build.SUPPORTED_ABIS.contains("arm64-v8a")) "arm64-v8a" else Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a"
+        val is64Bit = runCatching { android.os.Process.is64Bit() }.getOrDefault(true)
+        val candidateAbis = if (is64Bit) {
+            Build.SUPPORTED_64_BIT_ABIS.toList().ifEmpty { listOf("arm64-v8a", "x86_64") }
+        } else {
+            Build.SUPPORTED_32_BIT_ABIS.toList().ifEmpty { listOf("armeabi-v7a", "armeabi", "x86") }
+        }
         ZipFile(apkFile).use { zip ->
+            val availableAbis = linkedSetOf<String>()
+            val scanEntries = zip.entries()
+            while (scanEntries.hasMoreElements()) {
+                val name = scanEntries.nextElement().name
+                if (name.startsWith("lib/") && name.endsWith(".so")) {
+                    val parts = name.split("/")
+                    if (parts.size >= 3) availableAbis.add(parts[1])
+                }
+            }
+            val selectedAbi = candidateAbis.firstOrNull { it in availableAbis } ?: return
+
             val entries = zip.entries()
             while (entries.hasMoreElements()) {
                 val entry = entries.nextElement()
-                if (entry.name.startsWith("lib/$preferredAbi/") && entry.name.endsWith(".so")) {
+                if (entry.name.startsWith("lib/$selectedAbi/") && entry.name.endsWith(".so")) {
                     val outFile = storageManager.resolveSafeChild(targetLibDir, entry.name.substringAfterLast('/'))
                     if (outFile.exists()) outFile.setWritable(true)
                     zip.getInputStream(entry).use { input ->

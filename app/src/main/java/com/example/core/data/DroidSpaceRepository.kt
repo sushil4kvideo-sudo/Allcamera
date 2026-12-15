@@ -210,7 +210,7 @@ class DroidSpaceRepository(private val context: Context) {
         if (!profile.isRunning) {
             deviceDao.setDeviceRunning(profile.id, true, System.currentTimeMillis())
         }
-        appDao.updateRunState(app.id, true, System.currentTimeMillis(), app.lastCrashSummary)
+        appDao.updateRunState(app.id, true, System.currentTimeMillis(), null)
         virtualEngine.launchApp(context, profile, app)
         addDiagnosticLog(
             deviceId = profile.id,

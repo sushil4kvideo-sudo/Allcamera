@@ -1,6 +1,7 @@
 package com.example.runtime
 
 import android.Manifest
+import android.app.Application
 import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
@@ -10,6 +11,7 @@ import android.content.IntentFilter
 import android.content.ServiceConnection
 import android.content.SharedPreferences
 import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.content.res.AssetManager
 import android.content.res.Configuration
@@ -50,17 +52,39 @@ class VirtualContextWrapper(
     private val guestClassLoader: ClassLoader,
     private val guestResources: Resources?,
     private val guestAssets: AssetManager?,
-    private val guestApplicationInfo: ApplicationInfo? = null
+    private val guestApplicationInfo: ApplicationInfo? = null,
+    private val guestPackageInfo: PackageInfo? = null
 ) : ContextWrapper(base) {
+
+    @Volatile
+    var guestApplication: Application? = null
 
     private val virtualFilesDir = safeSubdir(virtualDataDir, "files")
     private val virtualPrefsDir = safeSubdir(virtualDataDir, "shared_prefs")
     private val virtualDbDir = safeSubdir(virtualDataDir, "databases")
     private val virtualExtFilesDir = safeSubdir(virtualDataDir, "external_files")
+    private val virtualExtCacheDir = safeSubdir(virtualCacheDir, "external_cache")
+    private val virtualNoBackupDir = safeSubdir(virtualDataDir, "no_backup")
+    private val virtualObbDir = safeSubdir(virtualDataDir, "obb")
     private val virtualCodeCacheDir = safeSubdir(virtualCacheDir, "code_cache")
 
     private val permissionManager = PermissionSandboxManager(base.applicationContext)
     private val hardwareClient = VirtualHardwareClient(base.applicationContext)
+
+    private val virtualPackageManager: PackageManager by lazy {
+        VirtualPackageManager(
+            base = base.packageManager,
+            guestPackageName = appInfoModel.packageName,
+            guestPackageInfo = guestPackageInfo,
+            guestAppInfo = applicationInfo,
+            guestResources = guestResources,
+            launchActivity = appInfoModel.launchActivity,
+            appName = appInfoModel.appName
+        )
+    }
+
+    private var guestTheme: Resources.Theme? = null
+    private var guestLayoutInflater: android.view.LayoutInflater? = null
 
     private val virtualConfig: Configuration =
         DeviceIdentityVirtualizer.createVirtualConfiguration(base.resources.configuration, profile)
@@ -81,13 +105,41 @@ class VirtualContextWrapper(
 
     override fun getOpPackageName(): String = baseContext.packageName
 
-    override fun getApplicationInfo(): ApplicationInfo = guestApplicationInfo ?: super.getApplicationInfo()
+    override fun getPackageCodePath(): String =
+        appInfoModel.apkPath.ifBlank { super.getPackageCodePath() }
 
-    override fun getApplicationContext(): Context = this
+    override fun getPackageResourcePath(): String =
+        appInfoModel.apkPath.ifBlank { super.getPackageResourcePath() }
+
+    override fun getPackageManager(): PackageManager = virtualPackageManager
+
+    override fun getApplicationInfo(): ApplicationInfo = guestApplicationInfo ?: ApplicationInfo().apply {
+        packageName = appInfoModel.packageName
+        sourceDir = appInfoModel.apkPath
+        publicSourceDir = appInfoModel.apkPath
+        dataDir = virtualDataDir.absolutePath
+        nativeLibraryDir = appInfoModel.nativeLibDir
+        nonLocalizedLabel = appInfoModel.appName
+        targetSdkVersion = appInfoModel.targetSdk
+        minSdkVersion = appInfoModel.minSdk
+    }
+
+    override fun getApplicationContext(): Context = guestApplication ?: this
+
+    override fun createPackageContext(packageName: String?, flags: Int): Context {
+        if (packageName == appInfoModel.packageName) return this
+        return super.createPackageContext(packageName, flags)
+    }
 
     override fun getDataDir(): File = virtualDataDir
 
     override fun getFilesDir(): File = virtualFilesDir
+
+    override fun getNoBackupFilesDir(): File = virtualNoBackupDir
+
+    override fun getObbDir(): File = virtualObbDir
+
+    override fun getObbDirs(): Array<File> = arrayOf(virtualObbDir)
 
     override fun getCacheDir(): File = virtualCacheDir.apply { mkdirs() }
 
@@ -95,6 +147,12 @@ class VirtualContextWrapper(
 
     override fun getExternalFilesDir(type: String?): File =
         if (type == null) virtualExtFilesDir else safeSubdir(virtualExtFilesDir, type)
+
+    override fun getExternalFilesDirs(type: String?): Array<File> = arrayOf(getExternalFilesDir(type))
+
+    override fun getExternalCacheDir(): File = virtualExtCacheDir
+
+    override fun getExternalCacheDirs(): Array<File> = arrayOf(virtualExtCacheDir)
 
     override fun getDir(name: String?, mode: Int): File =
         safeSubdir(virtualDataDir, "app_${sanitizeName(name ?: "default")}")
@@ -119,7 +177,7 @@ class VirtualContextWrapper(
     ): SQLiteDatabase {
         val dbFile = getDatabasePath(name)
         dbFile.parentFile?.mkdirs()
-        return SQLiteDatabase.openOrCreateDatabase(dbFile, factory)
+        return SQLiteDatabase.openOrCreateDatabase(dbFile.absolutePath, factory, errorHandler)
     }
 
     override fun deleteDatabase(name: String?): Boolean {
@@ -158,21 +216,45 @@ class VirtualContextWrapper(
 
     override fun getAssets(): AssetManager = guestAssets ?: super.getAssets()
 
+    override fun setTheme(resid: Int) {
+        val res = guestResources
+        if (res != null && resid != 0) {
+            val theme = guestTheme ?: res.newTheme().also { guestTheme = it }
+            theme.applyStyle(resid, true)
+        } else {
+            super.setTheme(resid)
+        }
+    }
+
+    override fun getTheme(): Resources.Theme {
+        val res = guestResources
+        if (res != null) {
+            return guestTheme ?: res.newTheme().apply {
+                val themeRes = guestApplicationInfo?.theme ?: 0
+                if (themeRes != 0) applyStyle(themeRes, true)
+                else applyStyle(android.R.style.Theme_DeviceDefault, true)
+            }.also { guestTheme = it }
+        }
+        return super.getTheme()
+    }
+
     override fun createConfigurationContext(overrideConfiguration: Configuration): Context {
         val merged = DeviceIdentityVirtualizer.createVirtualConfiguration(overrideConfiguration, profile)
         return super.createConfigurationContext(merged)
     }
 
     override fun checkSelfPermission(permission: String): Int {
-        val db = DroidSpaceDatabase.getInstance(baseContext.applicationContext)
-        val granted = runBlocking {
-            permissionManager.isEffectivelyGranted(
-                dao = db.virtualPermissionDao(),
-                deviceId = profile.id,
-                packageName = appInfoModel.packageName,
-                permission = permission
-            )
-        }
+        val granted = runCatching {
+            val db = DroidSpaceDatabase.getInstance(baseContext.applicationContext)
+            runBlocking {
+                permissionManager.isEffectivelyGranted(
+                    dao = db.virtualPermissionDao(),
+                    deviceId = profile.id,
+                    packageName = appInfoModel.packageName,
+                    permission = permission
+                )
+            }
+        }.getOrDefault(false)
         return if (granted) PackageManager.PERMISSION_GRANTED else PackageManager.PERMISSION_DENIED
     }
 
@@ -181,6 +263,10 @@ class VirtualContextWrapper(
 
     override fun getSystemService(name: String): Any? {
         when (name) {
+            LAYOUT_INFLATER_SERVICE -> {
+                return guestLayoutInflater ?: android.view.LayoutInflater.from(baseContext).cloneInContext(this)
+                    .also { guestLayoutInflater = it }
+            }
             CAMERA_SERVICE -> {
                 if (!profile.hardwareBridge.cameraEnabled) {
                     throw SecurityException("Droid Space: Camera bridge disabled for ${profile.name}")
@@ -195,11 +281,8 @@ class VirtualContextWrapper(
                 }
             }
             LOCATION_SERVICE -> {
-                if (!profile.hardwareBridge.locationEnabled ||
-                    (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED &&
-                        checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED)
-                ) {
-                    throw SecurityException("Droid Space: Location bridge denied for ${appInfoModel.packageName}")
+                if (!profile.hardwareBridge.locationEnabled) {
+                    throw SecurityException("Droid Space: Location bridge disabled for ${profile.name}")
                 }
             }
         }
@@ -209,7 +292,19 @@ class VirtualContextWrapper(
     override fun startActivity(intent: Intent?) {
         if (intent == null) return
         val routed = VirtualRuntimeRegistry.rewriteGuestActivityIntent(this, intent)
+        if (baseContext !is android.app.Activity) {
+            routed.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
         super.startActivity(routed)
+    }
+
+    override fun startActivity(intent: Intent?, options: android.os.Bundle?) {
+        if (intent == null) return
+        val routed = VirtualRuntimeRegistry.rewriteGuestActivityIntent(this, intent)
+        if (baseContext !is android.app.Activity) {
+            routed.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        super.startActivity(routed, options)
     }
 
     override fun startService(service: Intent?): ComponentName? {
@@ -218,6 +313,14 @@ class VirtualContextWrapper(
             return VirtualServiceManager.startVirtualService(this, target, service)
         }
         return super.startService(service)
+    }
+
+    override fun startForegroundService(service: Intent?): ComponentName? {
+        val target = service?.component?.className
+        if (!target.isNullOrBlank() && target in appInfoModel.declaredServices) {
+            return VirtualServiceManager.startVirtualService(this, target, service)
+        }
+        return super.startForegroundService(service)
     }
 
     override fun stopService(name: Intent?): Boolean {
@@ -234,6 +337,10 @@ class VirtualContextWrapper(
             return VirtualServiceManager.bindVirtualService(this, target, service, conn)
         }
         return super.bindService(service, conn, flags)
+    }
+
+    override fun unbindService(conn: ServiceConnection) {
+        runCatching { super.unbindService(conn) }
     }
 
     override fun sendBroadcast(intent: Intent?) {
@@ -264,6 +371,14 @@ class VirtualContextWrapper(
         filter: IntentFilter?,
         broadcastPermission: String?,
         scheduler: Handler?
+    ): Intent? = registerReceiver(receiver, filter)
+
+    override fun registerReceiver(
+        receiver: BroadcastReceiver?,
+        filter: IntentFilter?,
+        broadcastPermission: String?,
+        scheduler: Handler?,
+        flags: Int
     ): Intent? = registerReceiver(receiver, filter)
 
     override fun unregisterReceiver(receiver: BroadcastReceiver?) {

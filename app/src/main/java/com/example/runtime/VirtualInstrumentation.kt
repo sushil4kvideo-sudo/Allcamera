@@ -28,11 +28,19 @@ class VirtualInstrumentation(
             val targetClass = intent?.getStringExtra(VirtualRuntimeRegistry.EXTRA_TARGET_ACTIVITY)
                 ?: runtime.appInfo.launchActivity
             if (!targetClass.isNullOrBlank()) {
-                val guestClazz = runtime.dexClassLoader.loadClass(targetClass)
-                val activity = guestClazz.getDeclaredConstructor().newInstance() as Activity
-                runtime.instrumentationActive = true
-                runtime.executionMode = "INSTRUMENTATION_NATIVE_WINDOW"
-                return activity
+                return try {
+                    val guestClazz = runtime.dexClassLoader.loadClass(targetClass)
+                    val activity = guestClazz.getDeclaredConstructor().newInstance() as Activity
+                    runtime.instrumentationActive = true
+                    runtime.executionMode = "INSTRUMENTATION_NATIVE_WINDOW"
+                    activity
+                } catch (t: Throwable) {
+                    val cause = generateSequence(t) { it.cause }.last()
+                    val msg = "${cause::class.java.simpleName}: ${cause.message}\n\n${cause.stackTraceToString()}"
+                    recordGuestCrash(runtime, msg, "Instantiation failed for $targetClass: ${cause::class.java.simpleName}")
+                    intent?.putExtra(VirtualContainerActivity.EXTRA_CRASH_ONLY_MESSAGE, msg)
+                    base.newActivity(cl, className, intent)
+                }
             }
         }
         return base.newActivity(cl, className, intent)
@@ -40,7 +48,8 @@ class VirtualInstrumentation(
 
     override fun callActivityOnCreate(activity: Activity?, icicle: Bundle?) {
         val runtime = VirtualRuntimeRegistry.activeRuntime
-        if (activity != null && runtime != null && activity.javaClass.classLoader === runtime.dexClassLoader) {
+        val isGuest = activity != null && runtime != null && activity.javaClass.classLoader === runtime.dexClassLoader
+        if (isGuest && activity != null && runtime != null) {
             patchGuestActivityContext(activity, runtime)
             VirtualRuntimeRegistry.recordVerification(
                 appContext,
@@ -48,21 +57,109 @@ class VirtualInstrumentation(
                 CompatibilityStatus.WORKING,
                 "Launched ${activity.javaClass.name} via VirtualInstrumentation native Activity Window."
             )
+            try {
+                base.callActivityOnCreate(activity, icicle)
+            } catch (t: Throwable) {
+                handleGuestLifecycleCrash(activity, runtime, t)
+            }
+            return
         }
         base.callActivityOnCreate(activity, icicle)
     }
 
-    override fun callActivityOnResume(activity: Activity?) {
-        super.callActivityOnResume(activity)
+    override fun callActivityOnCreate(
+        activity: Activity?,
+        icicle: Bundle?,
+        persistentState: android.os.PersistableBundle?
+    ) {
+        val runtime = VirtualRuntimeRegistry.activeRuntime
+        val isGuest = activity != null && runtime != null && activity.javaClass.classLoader === runtime.dexClassLoader
+        if (isGuest && activity != null && runtime != null) {
+            patchGuestActivityContext(activity, runtime)
+            try {
+                base.callActivityOnCreate(activity, icicle, persistentState)
+            } catch (t: Throwable) {
+                handleGuestLifecycleCrash(activity, runtime, t)
+            }
+            return
+        }
+        base.callActivityOnCreate(activity, icicle, persistentState)
+    }
+
+    override fun callActivityOnStart(activity: Activity?) {
         val runtime = VirtualRuntimeRegistry.activeRuntime
         if (activity != null && runtime != null && activity.javaClass.classLoader === runtime.dexClassLoader) {
-            VirtualRuntimeRegistry.recordVerification(
-                appContext,
-                "guest_ui_rendering",
-                CompatibilityStatus.WORKING,
-                "Guest UI active & resumed for ${activity.javaClass.simpleName} (${runtime.profile.name})."
-            )
+            try {
+                base.callActivityOnStart(activity)
+            } catch (t: Throwable) {
+                handleGuestLifecycleCrash(activity, runtime, t)
+            }
+            return
         }
+        base.callActivityOnStart(activity)
+    }
+
+    override fun callActivityOnResume(activity: Activity?) {
+        val runtime = VirtualRuntimeRegistry.activeRuntime
+        if (activity != null && runtime != null && activity.javaClass.classLoader === runtime.dexClassLoader) {
+            try {
+                base.callActivityOnResume(activity)
+                VirtualRuntimeRegistry.recordVerification(
+                    appContext,
+                    "guest_ui_rendering",
+                    CompatibilityStatus.WORKING,
+                    "Guest UI active & resumed for ${activity.javaClass.simpleName} (${runtime.profile.name})."
+                )
+            } catch (t: Throwable) {
+                handleGuestLifecycleCrash(activity, runtime, t)
+            }
+            return
+        }
+        base.callActivityOnResume(activity)
+    }
+
+    override fun callActivityOnPause(activity: Activity?) {
+        base.callActivityOnPause(activity)
+    }
+
+    override fun callActivityOnStop(activity: Activity?) {
+        base.callActivityOnStop(activity)
+    }
+
+    override fun callActivityOnDestroy(activity: Activity?) {
+        base.callActivityOnDestroy(activity)
+    }
+
+    override fun callActivityOnRestart(activity: Activity?) {
+        base.callActivityOnRestart(activity)
+    }
+
+    override fun callActivityOnNewIntent(activity: Activity?, intent: Intent?) {
+        base.callActivityOnNewIntent(activity, intent)
+    }
+
+    override fun callActivityOnSaveInstanceState(activity: Activity, outState: Bundle) {
+        base.callActivityOnSaveInstanceState(activity, outState)
+    }
+
+    override fun callActivityOnRestoreInstanceState(activity: Activity, savedInstanceState: Bundle) {
+        base.callActivityOnRestoreInstanceState(activity, savedInstanceState)
+    }
+
+    override fun onException(obj: Any?, e: Throwable?): Boolean {
+        val runtime = VirtualRuntimeRegistry.activeRuntime
+        if (e != null && runtime != null && obj != null && obj.javaClass.classLoader === runtime.dexClassLoader) {
+            if (obj is Activity) {
+                handleGuestLifecycleCrash(obj, runtime, e)
+                return true
+            }
+            val cause = generateSequence(e) { it.cause }.last()
+            val msg = "${cause::class.java.simpleName}: ${cause.message}\n\n${cause.stackTraceToString()}"
+            recordGuestCrash(runtime, msg, "Guest runtime exception: ${cause::class.java.simpleName}")
+            launchCrashRecoveryScreen(appContext, runtime, msg)
+            return true
+        }
+        return base.onException(obj, e)
     }
 
     /**
@@ -80,22 +177,79 @@ class VirtualInstrumentation(
         options: Bundle?
     ): ActivityResult? {
         val rewritten = VirtualRuntimeRegistry.rewriteGuestActivityIntent(who, intent)
-        val method: Method = findExecStartActivityMethod(base.javaClass)
+        val method: Method = findExecStartActivityMethod(base.javaClass, Activity::class.java)
             ?: return null
         method.isAccessible = true
-        return method.invoke(base, who, contextThread, token, target, rewritten, requestCode, options) as? ActivityResult
+        return try {
+            method.invoke(base, who, contextThread, token, target, rewritten, requestCode, options) as? ActivityResult
+        } catch (e: java.lang.reflect.InvocationTargetException) {
+            throw e.cause ?: e
+        }
     }
 
-    private fun findExecStartActivityMethod(clazz: Class<*>): Method? {
+    @Suppress("unused")
+    fun execStartActivity(
+        who: Context,
+        contextThread: IBinder,
+        token: IBinder?,
+        target: String?,
+        intent: Intent,
+        requestCode: Int,
+        options: Bundle?
+    ): ActivityResult? {
+        val rewritten = VirtualRuntimeRegistry.rewriteGuestActivityIntent(who, intent)
+        val method: Method = findExecStartActivityMethod(base.javaClass, String::class.java)
+            ?: return null
+        method.isAccessible = true
+        return try {
+            method.invoke(base, who, contextThread, token, target, rewritten, requestCode, options) as? ActivityResult
+        } catch (e: java.lang.reflect.InvocationTargetException) {
+            throw e.cause ?: e
+        }
+    }
+
+    private fun findExecStartActivityMethod(clazz: Class<*>, targetType: Class<*>): Method? {
         var cur: Class<*>? = clazz
         while (cur != null) {
             val found = cur.declaredMethods.firstOrNull {
-                it.name == "execStartActivity" && it.parameterTypes.size == 7
+                it.name == "execStartActivity" &&
+                    it.parameterTypes.size == 7 &&
+                    it.parameterTypes[3] == targetType
             }
             if (found != null) return found
             cur = cur.superclass
         }
         return null
+    }
+
+    private fun handleGuestLifecycleCrash(activity: Activity, runtime: LoadedGuestRuntime, t: Throwable) {
+        val cause = generateSequence(t) { it.cause }.last()
+        val msg = "${cause::class.java.simpleName}: ${cause.message}\n\n${cause.stackTraceToString()}"
+        recordGuestCrash(runtime, msg, "Launch failed for ${runtime.appInfo.packageName}: ${cause::class.java.simpleName}: ${cause.message}")
+        launchCrashRecoveryScreen(activity, runtime, msg)
+        runCatching { activity.finish() }
+    }
+
+    private fun recordGuestCrash(runtime: LoadedGuestRuntime, fullTrace: String, summary: String) {
+        runCatching {
+            java.io.File(runtime.dataDir, "last_crash.txt").writeText(fullTrace)
+        }
+        VirtualRuntimeRegistry.recordVerification(
+            appContext,
+            "guest_activity_execution",
+            CompatibilityStatus.UNSUPPORTED,
+            summary
+        )
+    }
+
+    private fun launchCrashRecoveryScreen(caller: Context, runtime: LoadedGuestRuntime, msg: String) {
+        val errIntent = Intent(caller, VirtualContainerActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            putExtra(VirtualContainerActivity.EXTRA_CRASH_ONLY_MESSAGE, msg)
+            putExtra(VirtualContainerActivity.EXTRA_APP_NAME, runtime.appInfo.appName)
+            putExtra(VirtualContainerActivity.EXTRA_PACKAGE_NAME, runtime.appInfo.packageName)
+        }
+        runCatching { caller.startActivity(errIntent) }
     }
 
     private fun patchGuestActivityContext(activity: Activity, runtime: LoadedGuestRuntime) {
@@ -108,7 +262,14 @@ class VirtualInstrumentation(
             mBaseField.set(activity, vCtx)
         }
 
-        // Patch ContextThemeWrapper.mResources & apply safe Android framework theme so host 0x7f IDs don't collide
+        // Reset ContextThemeWrapper.mInflater so LayoutInflater is never bound to stale host ContextImpl
+        runCatching {
+            val mInflaterField = ContextThemeWrapper::class.java.getDeclaredField("mInflater")
+            mInflaterField.isAccessible = true
+            mInflaterField.set(activity, null)
+        }
+
+        // Patch ContextThemeWrapper.mResources & apply the guest Activity's REAL manifest theme
         if (runtime.guestResources != null) {
             runCatching {
                 val mResField = ContextThemeWrapper::class.java.getDeclaredField("mResources")
@@ -119,7 +280,48 @@ class VirtualInstrumentation(
                 mThemeField.isAccessible = true
                 mThemeField.set(activity, null)
 
-                activity.setTheme(android.R.style.Theme_DeviceDefault)
+                runCatching {
+                    val mThemeResField = ContextThemeWrapper::class.java.getDeclaredField("mThemeResource")
+                    mThemeResField.isAccessible = true
+                    mThemeResField.setInt(activity, 0)
+                }
+
+                val guestThemeRes = runtime.resolveActivityTheme(activity.javaClass.name)
+                activity.setTheme(guestThemeRes)
+            }
+        }
+
+        // Refresh PhoneWindow's cached LayoutInflater & mWindowStyle (created during Activity.attach before mBase was patched)
+        runCatching {
+            val window = activity.window
+            if (window != null) {
+                runCatching {
+                    val mInflaterField = window.javaClass.getDeclaredField("mLayoutInflater")
+                    mInflaterField.isAccessible = true
+                    mInflaterField.set(window, android.view.LayoutInflater.from(vCtx).cloneInContext(activity))
+                }
+                runCatching {
+                    val mStyleField = android.view.Window::class.java.getDeclaredField("mWindowStyle")
+                    mStyleField.isAccessible = true
+                    mStyleField.set(window, null)
+                }
+            }
+        }
+
+        // Patch Activity.mComponent & Activity.mActivityInfo to guest component metadata
+        runCatching {
+            val mComponentField = Activity::class.java.getDeclaredField("mComponent")
+            mComponentField.isAccessible = true
+            mComponentField.set(
+                activity,
+                android.content.ComponentName(runtime.appInfo.packageName, activity.javaClass.name)
+            )
+        }
+        runtime.resolveActivityInfo(activity.javaClass.name)?.let { guestActInfo ->
+            runCatching {
+                val mActInfoField = Activity::class.java.getDeclaredField("mActivityInfo")
+                mActInfoField.isAccessible = true
+                mActInfoField.set(activity, guestActInfo)
             }
         }
 

@@ -25,6 +25,7 @@ data class LoadedGuestRuntime(
     val appInfo: VirtualAppInfo,
     val dexClassLoader: DexClassLoader,
     val guestResources: Resources?,
+    val guestPackageInfo: android.content.pm.PackageInfo?,
     val guestApplicationInfo: ApplicationInfo?,
     val appVirtualContext: VirtualContextWrapper,
     val guestApplication: Application?,
@@ -32,7 +33,19 @@ data class LoadedGuestRuntime(
     val cacheDir: File,
     var instrumentationActive: Boolean = false,
     var executionMode: String = "PENDING"
-)
+) {
+    fun resolveActivityInfo(className: String): android.content.pm.ActivityInfo? =
+        guestPackageInfo?.activities?.firstOrNull { it.name == className }
+
+    fun resolveActivityTheme(className: String): Int {
+        val actInfo = resolveActivityInfo(className)
+        val actTheme = actInfo?.theme ?: 0
+        if (actTheme != 0) return actTheme
+        val appTheme = guestApplicationInfo?.theme ?: 0
+        if (appTheme != 0) return appTheme
+        return android.R.style.Theme_DeviceDefault
+    }
+}
 
 /**
  * Process-scoped registry (lives inside `:sandbox`) managing the active loaded guest package,
@@ -77,10 +90,16 @@ object VirtualRuntimeRegistry {
         val dataDir = File(appInfo.dataDir).apply { mkdirs() }
         val cacheDir = File(appInfo.cacheDir).apply { mkdirs() }
         val optDir = File(cacheDir, "oat").apply { mkdirs() }
+        runCatching { File(dataDir, "last_crash.txt").delete() }
 
         val apkFile = File(appInfo.apkPath)
         require(apkFile.exists()) { "Installed APK missing at ${appInfo.apkPath}" }
         apkFile.setReadOnly()
+
+        val nativeDir = appInfo.nativeLibDir.takeIf { it.isNotBlank() }?.let { File(it) }
+        if (nativeDir != null && nativeDir.exists()) {
+            nativeDir.listFiles { f -> f.isFile && f.name.endsWith(".so") }?.forEach { it.setReadOnly() }
+        }
 
         // Include any split APKs stored alongside base.apk
         val splitApks = apkFile.parentFile?.listFiles { f ->
@@ -98,29 +117,62 @@ object VirtualRuntimeRegistry {
             ClassLoader.getSystemClassLoader()
         )
 
+        val pkgFlags = PackageManager.GET_ACTIVITIES or
+            PackageManager.GET_SERVICES or
+            PackageManager.GET_RECEIVERS or
+            PackageManager.GET_PROVIDERS or
+            PackageManager.GET_PERMISSIONS or
+            PackageManager.GET_META_DATA
+
         val pkgInfo = runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 hostContext.packageManager.getPackageArchiveInfo(
                     apkFile.absolutePath,
-                    PackageManager.PackageInfoFlags.of(0L)
+                    PackageManager.PackageInfoFlags.of(pkgFlags.toLong())
                 )
             } else {
                 @Suppress("DEPRECATION")
-                hostContext.packageManager.getPackageArchiveInfo(apkFile.absolutePath, 0)
+                hostContext.packageManager.getPackageArchiveInfo(apkFile.absolutePath, pkgFlags)
             }
         }.getOrNull()
 
-        val guestAppInfo = pkgInfo?.applicationInfo?.apply {
+        val splitPaths = splitApks.map { it.absolutePath }.toTypedArray()
+        val guestAppInfo = (pkgInfo?.applicationInfo ?: ApplicationInfo()).apply {
             sourceDir = apkFile.absolutePath
             publicSourceDir = apkFile.absolutePath
-            dataDir.absolutePath.let { this.dataDir = it }
+            if (splitPaths.isNotEmpty()) {
+                splitSourceDirs = splitPaths
+                splitPublicSourceDirs = splitPaths
+            }
+            this.dataDir = dataDir.absolutePath
             nativeLibraryDir = appInfo.nativeLibDir
             packageName = appInfo.packageName
+            if (targetSdkVersion == 0) targetSdkVersion = appInfo.targetSdk
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && minSdkVersion == 0) {
+                minSdkVersion = appInfo.minSdk
+            }
+        }
+        pkgInfo?.applicationInfo = guestAppInfo
+        pkgInfo?.activities?.forEach {
+            it.applicationInfo = guestAppInfo
+            it.packageName = appInfo.packageName
+        }
+        pkgInfo?.providers?.forEach {
+            it.applicationInfo = guestAppInfo
+            it.packageName = appInfo.packageName
+        }
+        pkgInfo?.services?.forEach {
+            it.applicationInfo = guestAppInfo
+            it.packageName = appInfo.packageName
+        }
+        pkgInfo?.receivers?.forEach {
+            it.applicationInfo = guestAppInfo
+            it.packageName = appInfo.packageName
         }
 
         val guestResources = runCatching {
-            guestAppInfo?.let { hostContext.packageManager.getResourcesForApplication(it) }
-        }.getOrNull()
+            hostContext.packageManager.getResourcesForApplication(guestAppInfo)
+        }.getOrNull() ?: createFallbackResources(hostContext, apkFile, splitApks)
 
         DeviceIdentityVirtualizer.applyInSandboxProcess(profile)
 
@@ -133,15 +185,18 @@ object VirtualRuntimeRegistry {
             guestClassLoader = dexClassLoader,
             guestResources = guestResources,
             guestAssets = guestResources?.assets,
-            guestApplicationInfo = guestAppInfo
+            guestApplicationInfo = guestAppInfo,
+            guestPackageInfo = pkgInfo
         )
 
         var guestApplication: Application? = null
         var guestApplicationStartupDegraded = false
-        if (!appInfo.applicationClassName.isNullOrBlank()) {
+        val appClassName = appInfo.applicationClassName?.takeIf { it.isNotBlank() }
+        if (appClassName != null) {
             try {
-                val appClazz = dexClassLoader.loadClass(appInfo.applicationClassName)
+                val appClazz = dexClassLoader.loadClass(appClassName)
                 val created = appClazz.getDeclaredConstructor().newInstance() as Application
+                appVirtualContext.guestApplication = created
                 val attachMethod = android.content.ContextWrapper::class.java
                     .getDeclaredMethod("attachBaseContext", Context::class.java)
                 attachMethod.isAccessible = true
@@ -152,7 +207,7 @@ object VirtualRuntimeRegistry {
                     hostContext,
                     "guest_application_lifecycle",
                     CompatibilityStatus.WORKING,
-                    "Executed ${appInfo.applicationClassName}.attachBaseContext + onCreate() inside sandbox."
+                    "Executed $appClassName.attachBaseContext + onCreate() inside sandbox."
                 )
             } catch (failure: Throwable) {
                 if (!SamsungCameraStartupRecovery.shouldContinueWithoutApplicationOnCreate(
@@ -167,9 +222,9 @@ object VirtualRuntimeRegistry {
                 // Skip only this known failing Application startup hook and still try the declared
                 // launcher Activity. The Activity may continue to report additional unsupported
                 // Samsung framework dependencies; this is a recovery attempt, not an emulation.
-                guestApplication = null
+                guestApplication = createDefaultGuestApplication(appVirtualContext)
                 guestApplicationStartupDegraded = true
-                val detail = "Skipped ${appInfo.applicationClassName}.onCreate() after Samsung " +
+                val detail = "Skipped $appClassName.onCreate() after Samsung " +
                     "Camera reported an invalid/missing framework feature file. Attempting launcher " +
                     "Activity without guest Application initialization. Cause: ${failure.message}"
                 recordVerification(
@@ -179,6 +234,8 @@ object VirtualRuntimeRegistry {
                     detail
                 )
             }
+        } else {
+            guestApplication = createDefaultGuestApplication(appVirtualContext)
         }
 
         VirtualContentProviderHost.registerManifestProviders(
@@ -192,6 +249,7 @@ object VirtualRuntimeRegistry {
             appInfo = appInfo,
             dexClassLoader = dexClassLoader,
             guestResources = guestResources,
+            guestPackageInfo = pkgInfo,
             guestApplicationInfo = guestAppInfo,
             appVirtualContext = appVirtualContext,
             guestApplication = guestApplication,
@@ -207,6 +265,34 @@ object VirtualRuntimeRegistry {
         return runtime
     }
 
+    private fun createDefaultGuestApplication(appVirtualContext: VirtualContextWrapper): Application {
+        val app = Application()
+        appVirtualContext.guestApplication = app
+        runCatching {
+            val attachMethod = android.content.ContextWrapper::class.java
+                .getDeclaredMethod("attachBaseContext", Context::class.java)
+            attachMethod.isAccessible = true
+            attachMethod.invoke(app, appVirtualContext)
+            app.onCreate()
+        }
+        return app
+    }
+
+    @Suppress("DEPRECATION")
+    private fun createFallbackResources(
+        hostContext: Context,
+        apkFile: File,
+        splitApks: List<File>
+    ): Resources? = runCatching {
+        val am = android.content.res.AssetManager::class.java.getDeclaredConstructor().newInstance()
+        val addAssetPath = android.content.res.AssetManager::class.java.getDeclaredMethod("addAssetPath", String::class.java)
+        addAssetPath.isAccessible = true
+        addAssetPath.invoke(am, apkFile.absolutePath)
+        splitApks.forEach { split -> addAssetPath.invoke(am, split.absolutePath) }
+        val hostRes = hostContext.resources
+        Resources(am, hostRes.displayMetrics, hostRes.configuration)
+    }.getOrNull()
+
     fun rewriteGuestActivityIntent(caller: Context, rawIntent: Intent): Intent {
         val runtime = activeRuntime ?: return rawIntent
         val targetComp = rawIntent.component
@@ -221,7 +307,13 @@ object VirtualRuntimeRegistry {
             return rawIntent
         }
 
-        val stubClass = nextStubClass()
+        val actInfo = runtime.resolveActivityInfo(targetClass)
+        val stubClass = when (actInfo?.launchMode) {
+            android.content.pm.ActivityInfo.LAUNCH_SINGLE_TOP -> StubActivitySingleTop::class.java
+            android.content.pm.ActivityInfo.LAUNCH_SINGLE_TASK,
+            android.content.pm.ActivityInfo.LAUNCH_SINGLE_INSTANCE -> StubActivitySingleTask::class.java
+            else -> nextStubClass()
+        }
         return Intent(rawIntent).apply {
             component = ComponentName(caller.applicationContext.packageName, stubClass.name)
             putExtra(EXTRA_TARGET_ACTIVITY, targetClass)
@@ -243,8 +335,11 @@ object VirtualRuntimeRegistry {
             guestClassLoader = runtime.dexClassLoader,
             guestResources = runtime.guestResources,
             guestAssets = runtime.guestResources?.assets,
-            guestApplicationInfo = runtime.guestApplicationInfo
-        )
+            guestApplicationInfo = runtime.guestApplicationInfo,
+            guestPackageInfo = runtime.guestPackageInfo
+        ).apply {
+            guestApplication = runtime.guestApplication
+        }
     }
 
     fun recordVerification(

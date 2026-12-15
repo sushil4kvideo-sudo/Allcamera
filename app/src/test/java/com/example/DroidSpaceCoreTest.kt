@@ -470,6 +470,285 @@ class DroidSpaceCoreTest {
         dao.deleteDeviceById(profile.id)
     }
 
+    @Test
+    fun `virtual context exposes guest Application, VirtualPackageManager, and cloned LayoutInflater`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val storage = VirtualStorageManager(context)
+        val profile = DeviceProfilePresets.defaultSeedProfiles().first()
+
+        val guestAppInfo = android.content.pm.ApplicationInfo().apply {
+            packageName = "com.test.guestpm"
+            theme = android.R.style.Theme_Material_Light
+        }
+        val guestActivityInfo = android.content.pm.ActivityInfo().apply {
+            packageName = "com.test.guestpm"
+            name = "com.test.guestpm.MainActivity"
+            theme = android.R.style.Theme_Material_NoActionBar
+            applicationInfo = guestAppInfo
+        }
+        val guestProviderInfo = android.content.pm.ProviderInfo().apply {
+            packageName = "com.test.guestpm"
+            name = "com.test.guestpm.InitProvider"
+            authority = "com.test.guestpm.androidx-startup"
+            applicationInfo = guestAppInfo
+        }
+        val guestPkgInfo = android.content.pm.PackageInfo().apply {
+            packageName = "com.test.guestpm"
+            versionName = "2.4.1"
+            applicationInfo = guestAppInfo
+            activities = arrayOf(guestActivityInfo)
+            providers = arrayOf(guestProviderInfo)
+        }
+        val guestApp = Application()
+        val dataDir = storage.appDataDir(profile.storageFolderName, "com.test.guestpm", 1).apply { mkdirs() }
+        val cacheDir = storage.appCacheDir(profile.storageFolderName, "com.test.guestpm", 1).apply { mkdirs() }
+        val appInfoModel = VirtualAppInfo(
+            id = "vm-pm-1",
+            deviceId = profile.id,
+            packageName = "com.test.guestpm",
+            appName = "Guest PM App",
+            versionName = "2.4.1",
+            versionCode = 24L,
+            minSdk = 24,
+            targetSdk = 36,
+            launchActivity = "com.test.guestpm.MainActivity",
+            applicationClassName = null,
+            apkPath = "",
+            nativeLibDir = "",
+            dataDir = dataDir.absolutePath,
+            cacheDir = cacheDir.absolutePath,
+            supportedAbis = listOf("arm64-v8a"),
+            dexCount = 1,
+            requestedPermissions = emptyList(),
+            missingFrameworkDeps = emptyList(),
+            compatibilityVerdict = ApkCompatibilityVerdict.COMPATIBLE,
+            compatibilityNotes = "Test"
+        )
+        val vCtx = VirtualContextWrapper(
+            base = context,
+            profile = profile,
+            appInfoModel = appInfoModel,
+            virtualDataDir = dataDir,
+            virtualCacheDir = cacheDir,
+            guestClassLoader = context.classLoader,
+            guestResources = context.resources,
+            guestAssets = context.assets,
+            guestApplicationInfo = guestAppInfo,
+            guestPackageInfo = guestPkgInfo
+        ).apply {
+            guestApplication = guestApp
+        }
+
+        // 1. applicationContext must be an Application (prevents ClassCastException in AndroidViewModel / Hilt)
+        assertTrue(vCtx.applicationContext is Application)
+        assertEquals(guestApp, vCtx.applicationContext)
+
+        // 2. VirtualPackageManager resolves guest package/activity/provider without OS installation
+        val resolvedPkg = vCtx.packageManager.getPackageInfo("com.test.guestpm", PackageManager.GET_PROVIDERS)
+        assertEquals("2.4.1", resolvedPkg.versionName)
+        val resolvedAct = vCtx.packageManager.getActivityInfo(
+            android.content.ComponentName("com.test.guestpm", "com.test.guestpm.MainActivity"),
+            0
+        )
+        assertEquals(android.R.style.Theme_Material_NoActionBar, resolvedAct.theme)
+        val resolvedProvider = vCtx.packageManager.resolveContentProvider("com.test.guestpm.androidx-startup", 0)
+        assertNotNull(resolvedProvider)
+        assertEquals("com.test.guestpm.InitProvider", resolvedProvider?.name)
+
+        // 3. LayoutInflater must be cloned to VirtualContextWrapper
+        val inflater = vCtx.getSystemService(Context.LAYOUT_INFLATER_SERVICE) as android.view.LayoutInflater
+        assertEquals(vCtx, inflater.context)
+
+        // 4. API 26+ 5-arg registerReceiver overload works with flags
+        var received = false
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(c: Context?, i: Intent?) {
+                received = true
+            }
+        }
+        vCtx.registerReceiver(receiver, IntentFilter("com.test.guestpm.EVT"), null, null, Context.RECEIVER_NOT_EXPORTED)
+        vCtx.sendBroadcast(Intent("com.test.guestpm.EVT"))
+        assertTrue(received)
+    }
+
+    @Test
+    fun `binary AXML parser isolates intent filters and resolves attribute names via resource map`() {
+        val strings = listOf(
+            "", // idx 0: blank attr name resolved via CHUNK_XML_RESOURCE_MAP -> android:name (0x01010003)
+            "manifest",
+            "package",
+            "com.example.splitfilter",
+            "application",
+            "activity",
+            ".DeepLinkOnly",
+            "intent-filter",
+            "action",
+            "android.intent.action.MAIN",
+            "category",
+            "android.intent.category.DEFAULT",
+            "android.intent.category.LAUNCHER",
+            ".RealLauncher"
+        )
+        val axml = buildSyntheticAxml(
+            strings = strings,
+            resourceMap = intArrayOf(0x01010003), // idx 0 -> android:name
+            tags = listOf(
+                SyntheticTag.Start("manifest", listOf(Triple(-1, 2, 3))),
+                SyntheticTag.Start("application", emptyList()),
+                // Activity 1 has MAIN in filter 1 and LAUNCHER in filter 2 -> must NOT be chosen as MAIN+LAUNCHER
+                SyntheticTag.Start("activity", listOf(Triple(-1, 0, 6))),
+                SyntheticTag.Start("intent-filter", emptyList()),
+                SyntheticTag.Start("action", listOf(Triple(-1, 0, 9))),
+                SyntheticTag.End("intent-filter"),
+                SyntheticTag.Start("intent-filter", emptyList()),
+                SyntheticTag.Start("category", listOf(Triple(-1, 0, 12))),
+                SyntheticTag.End("intent-filter"),
+                SyntheticTag.End("activity"),
+                // Activity 2 has MAIN + LAUNCHER together in the same filter
+                SyntheticTag.Start("activity", listOf(Triple(-1, 0, 13))),
+                SyntheticTag.Start("intent-filter", emptyList()),
+                SyntheticTag.Start("action", listOf(Triple(-1, 0, 9))),
+                SyntheticTag.Start("category", listOf(Triple(-1, 0, 12))),
+                SyntheticTag.End("intent-filter"),
+                SyntheticTag.End("activity"),
+                SyntheticTag.End("application"),
+                SyntheticTag.End("manifest")
+            )
+        )
+
+        val summary = com.example.packagemanager.BinaryXmlManifestParser.parse(axml)
+        assertEquals("com.example.splitfilter", summary.packageName)
+        assertEquals("com.example.splitfilter.RealLauncher", summary.mainLauncherActivity)
+    }
+
+    @Test
+    fun `loadPackage initializes fallback Application, resources, PackageManager, and activity routing`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = DroidSpaceRepository(context)
+        val profile = DeviceProfilePresets.defaultSeedProfiles().first()
+        val (uri, report) = repo.inspectBundledSampleGuestApk().getOrThrow()
+        val installed = repo.installApkToDevice(profile, uri, report).getOrThrow()
+
+        // On JVM Robolectric, DexClassLoader cannot execute Android .dex bytecode, so test loadPackage
+        // with applicationClassName = null to verify default Application, VirtualContextWrapper,
+        // VirtualPackageManager, Resources, and Stub intent routing.
+        val runtime = VirtualRuntimeRegistry.loadPackage(
+            context,
+            profile,
+            installed.copy(applicationClassName = null)
+        )
+        assertNotNull(runtime.guestApplication)
+        assertEquals(runtime.guestApplication, runtime.appVirtualContext.applicationContext)
+        assertTrue(runtime.appVirtualContext.packageManager is com.example.runtime.VirtualPackageManager)
+        assertNotNull(runtime.guestResources)
+        assertTrue(runtime.resolveActivityTheme("com.droidspace.guestsample.GuestMainActivity") != 0)
+
+        val rewritten = VirtualRuntimeRegistry.rewriteGuestActivityIntent(
+            runtime.appVirtualContext,
+            Intent().setClassName(installed.packageName, "com.droidspace.guestsample.GuestSettingsActivity")
+        )
+        assertEquals(
+            "com.droidspace.guestsample.GuestSettingsActivity",
+            rewritten.getStringExtra(VirtualRuntimeRegistry.EXTRA_TARGET_ACTIVITY)
+        )
+    }
+
+    private sealed interface SyntheticTag {
+        data class Start(val name: String, val attrs: List<Triple<Int, Int, Int>>) : SyntheticTag
+        data class End(val name: String) : SyntheticTag
+    }
+
+    private fun buildSyntheticAxml(
+        strings: List<String>,
+        resourceMap: IntArray,
+        tags: List<SyntheticTag>
+    ): ByteArray {
+        val idxOf = strings.withIndex().associate { it.value to it.index }
+        // Build UTF-16LE string pool chunk
+        val strPayloads = strings.map { s ->
+            val chars = s.toCharArray()
+            val bb = java.nio.ByteBuffer.allocate(2 + chars.size * 2 + 2).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            bb.putShort(chars.size.toShort())
+            chars.forEach { bb.putShort(it.code.toShort()) }
+            bb.putShort(0)
+            bb.array()
+        }
+        val headerSize = 28
+        val offsetsSize = strings.size * 4
+        val rawStringsSize = strPayloads.sumOf { it.size }
+        val paddedStringsSize = (rawStringsSize + 3) and 3.inv()
+        val stringsOffset = headerSize + offsetsSize
+        val poolChunkSize = stringsOffset + paddedStringsSize
+        val poolBuf = java.nio.ByteBuffer.allocate(poolChunkSize).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        poolBuf.putInt(0x001C0001)
+        poolBuf.putInt(poolChunkSize)
+        poolBuf.putInt(strings.size)
+        poolBuf.putInt(0) // styleCount
+        poolBuf.putInt(0) // flags (UTF-16)
+        poolBuf.putInt(stringsOffset)
+        poolBuf.putInt(0) // stylesOffset
+        var curOffset = 0
+        strPayloads.forEach { p ->
+            poolBuf.putInt(curOffset)
+            curOffset += p.size
+        }
+        strPayloads.forEach { poolBuf.put(it) }
+
+        val resChunkSize = 8 + resourceMap.size * 4
+        val resBuf = java.nio.ByteBuffer.allocate(resChunkSize).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        resBuf.putInt(0x00080180)
+        resBuf.putInt(resChunkSize)
+        resourceMap.forEach { resBuf.putInt(it) }
+
+        val tagChunks = tags.map { tag ->
+            when (tag) {
+                is SyntheticTag.Start -> {
+                    val size = 36 + tag.attrs.size * 20
+                    val b = java.nio.ByteBuffer.allocate(size).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                    b.putInt(0x00100102)
+                    b.putInt(size)
+                    b.putInt(1) // line
+                    b.putInt(-1) // comment
+                    b.putInt(-1) // ns
+                    b.putInt(idxOf.getValue(tag.name))
+                    b.putShort(20) // attrStart
+                    b.putShort(20) // attrSize
+                    b.putShort(tag.attrs.size.toShort())
+                    b.putShort(0)
+                    b.putShort(0)
+                    b.putShort(0)
+                    tag.attrs.forEach { (nsIdx, nameIdx, valIdx) ->
+                        b.putInt(nsIdx)
+                        b.putInt(nameIdx)
+                        b.putInt(valIdx)
+                        b.putInt(0x03000008) // TYPE_STRING
+                        b.putInt(valIdx)
+                    }
+                    b.array()
+                }
+                is SyntheticTag.End -> {
+                    val b = java.nio.ByteBuffer.allocate(24).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                    b.putInt(0x00100103)
+                    b.putInt(24)
+                    b.putInt(1)
+                    b.putInt(-1)
+                    b.putInt(-1)
+                    b.putInt(idxOf.getValue(tag.name))
+                    b.array()
+                }
+            }
+        }
+
+        val totalSize = 8 + poolChunkSize + resChunkSize + tagChunks.sumOf { it.size }
+        val out = java.nio.ByteBuffer.allocate(totalSize).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        out.putInt(0x00080003)
+        out.putInt(totalSize)
+        out.put(poolBuf.array())
+        out.put(resBuf.array())
+        tagChunks.forEach { out.put(it) }
+        return out.array()
+    }
+
     private fun createTestVirtualContext(
         base: Context,
         storage: VirtualStorageManager,

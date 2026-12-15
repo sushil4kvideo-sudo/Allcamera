@@ -253,7 +253,16 @@ abstract class DroidSpaceDatabase : RoomDatabase() {
                     context.applicationContext,
                     DroidSpaceDatabase::class.java,
                     "droid_space.db"
-                ).fallbackToDestructiveMigration(dropAllTables = true).build().also { INSTANCE = it }
+                )
+                    .fallbackToDestructiveMigration(dropAllTables = true)
+                    .addCallback(object : RoomDatabase.Callback() {
+                        override fun onOpen(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                            super.onOpen(db)
+                            runCatching { db.query("PRAGMA busy_timeout = 3000").close() }
+                        }
+                    })
+                    .build()
+                    .also { INSTANCE = it }
             }
         }
     }

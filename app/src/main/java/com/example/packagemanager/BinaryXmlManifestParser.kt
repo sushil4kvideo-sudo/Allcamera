@@ -34,8 +34,17 @@ object BinaryXmlManifestParser {
 
     private const val CHUNK_AXML_FILE = 0x00080003
     private const val CHUNK_STRING_POOL = 0x001C0001
+    private const val CHUNK_XML_RESOURCE_MAP = 0x00080180
     private const val CHUNK_XML_START_TAG = 0x00100102
     private const val CHUNK_XML_END_TAG = 0x00100103
+
+    private const val ATTR_ID_THEME = 0x01010000
+    private const val ATTR_ID_NAME = 0x01010003
+    private const val ATTR_ID_EXPORTED = 0x01010010
+    private const val ATTR_ID_AUTHORITIES = 0x01010018
+    private const val ATTR_ID_LAUNCH_MODE = 0x0101001D
+    private const val ATTR_ID_TARGET_ACTIVITY = 0x01010202
+    private const val ATTR_ID_PACKAGE = -1
 
     private const val ACTION_MAIN = "android.intent.action.MAIN"
     private const val CATEGORY_LAUNCHER = "android.intent.category.LAUNCHER"
@@ -52,6 +61,7 @@ object BinaryXmlManifestParser {
         buf.int // total file size
 
         var strings: List<String> = emptyList()
+        var resourceIds: IntArray = IntArray(0)
         var packageName: String? = null
         var appClassName: String? = null
 
@@ -69,6 +79,8 @@ object BinaryXmlManifestParser {
         var currentCompLaunchMode: String? = null
         var currentActions = mutableListOf<String>()
         var currentCategories = mutableListOf<String>()
+        var filterActions = mutableListOf<String>()
+        var filterCategories = mutableListOf<String>()
         var inIntentFilter = false
 
         var mainLauncherActivity: String? = null
@@ -83,6 +95,11 @@ object BinaryXmlManifestParser {
             when (chunkType) {
                 CHUNK_STRING_POOL -> {
                     strings = parseStringPool(axmlBytes, chunkStart, chunkSize)
+                }
+
+                CHUNK_XML_RESOURCE_MAP -> {
+                    val count = ((chunkSize - 8) / 4).coerceAtLeast(0).coerceAtMost(buf.remaining() / 4)
+                    resourceIds = IntArray(count) { buf.int }
                 }
 
                 CHUNK_XML_START_TAG -> {
@@ -108,7 +125,18 @@ object BinaryXmlManifestParser {
                             val valueStrIdx = buf.int
                             val valueType = (buf.int ushr 24) and 0xFF
                             val valueData = buf.int
-                            val attrName = strings.getOrNull(attrNameIdx).orEmpty()
+                            val rawName = strings.getOrNull(attrNameIdx).orEmpty()
+                            val attrName = rawName.ifBlank {
+                                when (resourceIds.getOrNull(attrNameIdx)) {
+                                    ATTR_ID_NAME -> "name"
+                                    ATTR_ID_EXPORTED -> "exported"
+                                    ATTR_ID_AUTHORITIES -> "authorities"
+                                    ATTR_ID_LAUNCH_MODE -> "launchMode"
+                                    ATTR_ID_TARGET_ACTIVITY -> "targetActivity"
+                                    ATTR_ID_THEME -> "theme"
+                                    else -> ""
+                                }
+                            }
                             val attrVal = when {
                                 valueStrIdx >= 0 -> strings.getOrNull(valueStrIdx).orEmpty()
                                 valueType == 0x12 -> if (valueData != 0) "true" else "false"
@@ -117,7 +145,7 @@ object BinaryXmlManifestParser {
                             }
                             if (attrName.isNotBlank()) attrs[attrName] = attrVal
                             val consumed = buf.position() - attrPos
-                            if (attrSize > consumed) {
+                            if (attrSize > consumed && attrPos + attrSize <= chunkStart + chunkSize) {
                                 buf.position(attrPos + attrSize)
                             }
                         }
@@ -151,15 +179,23 @@ object BinaryXmlManifestParser {
                             }
                             "intent-filter" -> {
                                 inIntentFilter = true
+                                filterActions = mutableListOf()
+                                filterCategories = mutableListOf()
                             }
                             "action" -> {
                                 if (inIntentFilter) {
-                                    attrs["name"]?.takeIf { it.isNotBlank() }?.let { currentActions.add(it) }
+                                    attrs["name"]?.takeIf { it.isNotBlank() }?.let {
+                                        currentActions.add(it)
+                                        filterActions.add(it)
+                                    }
                                 }
                             }
                             "category" -> {
                                 if (inIntentFilter) {
-                                    attrs["name"]?.takeIf { it.isNotBlank() }?.let { currentCategories.add(it) }
+                                    attrs["name"]?.takeIf { it.isNotBlank() }?.let {
+                                        currentCategories.add(it)
+                                        filterCategories.add(it)
+                                    }
                                 }
                             }
                         }
@@ -177,9 +213,9 @@ object BinaryXmlManifestParser {
                             inIntentFilter = false
                             if ((currentTagType == "activity" || currentTagType == "activity-alias") &&
                                 currentCompName != null &&
-                                currentActions.contains(ACTION_MAIN)
+                                filterActions.contains(ACTION_MAIN)
                             ) {
-                                if (currentCategories.contains(CATEGORY_LAUNCHER) && mainLauncherActivity == null) {
+                                if (filterCategories.contains(CATEGORY_LAUNCHER) && mainLauncherActivity == null) {
                                     mainLauncherActivity = currentCompName
                                 } else if (mainOnlyFallback == null) {
                                     mainOnlyFallback = currentCompName
@@ -232,6 +268,7 @@ object BinaryXmlManifestParser {
     }
 
     private fun parseStringPool(data: ByteArray, chunkStart: Int, chunkSize: Int): List<String> {
+        if (chunkSize < 28) return emptyList()
         val buf = ByteBuffer.wrap(data, chunkStart, chunkSize).order(ByteOrder.LITTLE_ENDIAN)
         buf.position(chunkStart + 8) // skip type + size
         val stringCount = buf.int
@@ -242,14 +279,16 @@ object BinaryXmlManifestParser {
         val isUtf8 = (flags and 0x00000100) != 0
 
         if (stringCount <= 0 || stringCount > 100_000) return emptyList()
+        if (buf.remaining() < stringCount * 4L) return emptyList()
         val offsets = IntArray(stringCount) { buf.int }
-        repeat(styleCount) { if (buf.remaining() >= 4) buf.int }
+        repeat(styleCount.coerceAtLeast(0)) { if (buf.remaining() >= 4) buf.int }
 
+        if (stringsOffset < 28 || stringsOffset > chunkSize) return emptyList()
         val poolStart = chunkStart + stringsOffset
         val result = ArrayList<String>(stringCount)
         for (offset in offsets) {
             val pos = poolStart + offset
-            if (pos < 0 || pos >= chunkStart + chunkSize) {
+            if (pos < poolStart || pos >= chunkStart + chunkSize) {
                 result.add("")
                 continue
             }

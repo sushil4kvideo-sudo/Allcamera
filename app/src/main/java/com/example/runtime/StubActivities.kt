@@ -24,6 +24,19 @@ open class BaseStubActivity : Activity() {
         super.onCreate(savedInstanceState)
 
         val runtime = VirtualRuntimeRegistry.activeRuntime
+        val crashMsg = intent?.getStringExtra(VirtualContainerActivity.EXTRA_CRASH_ONLY_MESSAGE)
+        if (!crashMsg.isNullOrBlank()) {
+            val errIntent = Intent(this, VirtualContainerActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                putExtra(VirtualContainerActivity.EXTRA_CRASH_ONLY_MESSAGE, crashMsg)
+                putExtra(VirtualContainerActivity.EXTRA_APP_NAME, runtime?.appInfo?.appName ?: "Virtual App")
+                putExtra(VirtualContainerActivity.EXTRA_PACKAGE_NAME, runtime?.appInfo?.packageName ?: "com.droidspace.probe")
+            }
+            startActivity(errIntent)
+            finish()
+            return
+        }
+
         if (runtime == null) {
             finish()
             return
@@ -141,6 +154,11 @@ open class BaseStubActivity : Activity() {
             mBase.isAccessible = true
             mBase.set(guest, vCtx)
         }
+        runCatching {
+            val mInflater = ContextThemeWrapper::class.java.getDeclaredField("mInflater")
+            mInflater.isAccessible = true
+            mInflater.set(guest, null)
+        }
         if (runtime.guestResources != null) {
             runCatching {
                 val mRes = ContextThemeWrapper::class.java.getDeclaredField("mResources")
@@ -149,7 +167,12 @@ open class BaseStubActivity : Activity() {
                 val mTheme = ContextThemeWrapper::class.java.getDeclaredField("mTheme")
                 mTheme.isAccessible = true
                 mTheme.set(guest, null)
-                guest.setTheme(android.R.style.Theme_DeviceDefault)
+                runCatching {
+                    val mThemeRes = ContextThemeWrapper::class.java.getDeclaredField("mThemeResource")
+                    mThemeRes.isAccessible = true
+                    mThemeRes.setInt(guest, 0)
+                }
+                guest.setTheme(runtime.resolveActivityTheme(guest.javaClass.name))
             }
         }
         val fieldsToCopy = listOf("mWindow", "mWindowManager", "mMainThread", "mUiThread", "mToken", "mComponent", "mIntent")
@@ -158,6 +181,18 @@ open class BaseStubActivity : Activity() {
                 val f = Activity::class.java.getDeclaredField(fieldName)
                 f.isAccessible = true
                 f.set(guest, f.get(this))
+            }
+        }
+        runCatching {
+            val mComponent = Activity::class.java.getDeclaredField("mComponent")
+            mComponent.isAccessible = true
+            mComponent.set(guest, android.content.ComponentName(runtime.appInfo.packageName, guest.javaClass.name))
+        }
+        runtime.resolveActivityInfo(guest.javaClass.name)?.let { actInfo ->
+            runCatching {
+                val f = Activity::class.java.getDeclaredField("mActivityInfo")
+                f.isAccessible = true
+                f.set(guest, actInfo)
             }
         }
         runCatching {

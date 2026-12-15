@@ -188,11 +188,19 @@ class VirtualHardwareClient(private val context: Context) {
         }
 
         val intent = Intent(context, VirtualHardwareBridgeService::class.java)
-        val bound = runCatching { context.bindService(intent, conn, Context.BIND_AUTO_CREATE) }.getOrDefault(false)
+        val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val bound = runCatching {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                context.bindService(intent, Context.BIND_AUTO_CREATE, executor, conn)
+            } else {
+                context.bindService(intent, conn, Context.BIND_AUTO_CREATE)
+            }
+        }.getOrDefault(false)
         if (bound) {
             latch.await(750, java.util.concurrent.TimeUnit.MILLISECONDS)
             runCatching { context.unbindService(conn) }
         }
+        executor.shutdown()
         return boundResult ?: Bundle().apply {
             putBoolean("allowed", false)
             putString("error", "HardwareBridgeService IPC unavailable.")
