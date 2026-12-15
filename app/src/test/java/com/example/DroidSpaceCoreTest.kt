@@ -868,7 +868,7 @@ class DroidSpaceCoreTest {
     }
 
     @Test
-    fun `sandbox crash bridge persists recovery state, routes OEM camera fallback, and orphan stub never stays open`() {
+    fun `sandbox crash bridge preserves OEM Samsung camera and orphan stub never stays open`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val profile = DeviceProfilePresets.defaultSeedProfiles().first()
         val camApp = VirtualAppInfo(
@@ -900,29 +900,32 @@ class DroidSpaceCoreTest {
         }.exceptionOrNull()
         assertTrue(preflightFailure is com.example.runtime.SamsungCameraUnsupportedHostException)
 
-        // Exercise the actual recovery routing and ensure the selected profile reaches the bridge.
-        val bridgeHost = org.robolectric.Robolectric.buildActivity(android.app.Activity::class.java).setup().get()
-        val bridgeStarted = com.example.runtime.SandboxCrashBridge.launchRecoveryOrCameraBridge(
-            caller = bridgeHost,
+        // Samsung Camera must stay on the OEM-only path; never substitute the generic Camera2 UI.
+        val recoveryHost = org.robolectric.Robolectric.buildActivity(android.app.Activity::class.java).setup().get()
+        val recoveryStarted = com.example.runtime.SandboxCrashBridge.launchRecoveryOrCameraBridge(
+            caller = recoveryHost,
             appInfo = camApp,
             profile = profile,
             fallbackAppName = camApp.appName,
             fallbackPackageName = camApp.packageName,
             errorText = "Samsung Camera preflight: unsupported physical host."
         )
-        assertTrue(bridgeStarted)
-        val bridgeIntent = shadowOf(bridgeHost).nextStartedActivity
+        assertTrue(recoveryStarted)
+        val recoveryIntent = shadowOf(recoveryHost).nextStartedActivity
         assertEquals(
-            com.example.runtime.SandboxCameraBridgeActivity::class.java.name,
-            bridgeIntent?.component?.className
+            VirtualContainerActivity::class.java.name,
+            recoveryIntent?.component?.className
         )
-        assertEquals(profile.name, bridgeIntent?.getStringExtra(
-            com.example.runtime.SandboxCameraBridgeActivity.EXTRA_DEVICE_NAME
-        ))
+        assertTrue(
+            recoveryIntent?.getStringExtra(VirtualContainerActivity.EXTRA_CRASH_ONLY_MESSAGE)
+                ?.contains("Original Samsung Camera was not replaced by Camera2 fallback.") == true
+        )
+        assertEquals("Camera", recoveryIntent?.getStringExtra(VirtualContainerActivity.EXTRA_APP_NAME))
         assertEquals(
-            "${profile.manufacturer} ${profile.model}",
-            bridgeIntent?.getStringExtra(com.example.runtime.SandboxCameraBridgeActivity.EXTRA_DEVICE_MODEL)
+            "com.sec.android.app.camera",
+            recoveryIntent?.getStringExtra(VirtualContainerActivity.EXTRA_PACKAGE_NAME)
         )
+        assertEquals(profile.name, recoveryIntent?.getStringExtra(VirtualContainerActivity.EXTRA_DEVICE_NAME))
 
         assertTrue(com.example.runtime.SandboxCrashBridge.isCameraFallbackEligible(camApp, "NoClassDefFoundError: SemFloatingFeature"))
         com.example.runtime.SandboxCrashBridge.savePendingCrash(
