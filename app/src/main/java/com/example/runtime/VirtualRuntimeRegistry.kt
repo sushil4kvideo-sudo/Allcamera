@@ -267,7 +267,6 @@ object VirtualRuntimeRegistry {
         )
 
         val appClassName = appInfo.applicationClassName?.takeIf { it.isNotBlank() }
-            ?: guestAppInfo.className?.takeIf { it.isNotBlank() }
             ?: Application::class.java.name
         val createdApplication = GuestAppComponentFactory.instantiateApplication(
             factory = guestComponentFactory,
