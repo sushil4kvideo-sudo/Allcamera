@@ -12,7 +12,7 @@ import kotlinx.coroutines.flow.map
 private val Context.droidSpaceDataStore by preferencesDataStore(name = "droid_space_settings")
 
 data class DroidSpaceSettings(
-    val darkTheme: Boolean = true,
+    val darkTheme: Boolean = false,
     val dynamicColor: Boolean = false,
     val sandboxProcessIsolation: Boolean = true,
     val readOnlyDexEnforcement: Boolean = true,
@@ -37,7 +37,7 @@ class AppPreferencesRepository(private val context: Context) {
 
     val settingsFlow: Flow<DroidSpaceSettings> = context.droidSpaceDataStore.data.map { prefs ->
         DroidSpaceSettings(
-            darkTheme = prefs[Keys.DARK_THEME] ?: true,
+            darkTheme = prefs[Keys.DARK_THEME] ?: false,
             dynamicColor = prefs[Keys.DYNAMIC_COLOR] ?: false,
             sandboxProcessIsolation = prefs[Keys.SANDBOX_ISOLATION] ?: true,
             readOnlyDexEnforcement = prefs[Keys.READ_ONLY_DEX] ?: true,

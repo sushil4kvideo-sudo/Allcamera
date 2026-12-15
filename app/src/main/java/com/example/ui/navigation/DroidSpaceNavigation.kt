@@ -1,7 +1,13 @@
 package com.example.ui.navigation
 
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -10,16 +16,19 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Apps
+import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.PhoneAndroid
-import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.outlined.Apps
+import androidx.compose.material.icons.outlined.CameraAlt
 import androidx.compose.material.icons.outlined.Dashboard
 import androidx.compose.material.icons.outlined.PhoneAndroid
-import androidx.compose.material.icons.outlined.Sensors
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
@@ -79,6 +88,7 @@ fun DroidSpaceApp(viewModel: DroidSpaceViewModel = viewModel()) {
     val isMicMonitoring by viewModel.isMicMonitoring.collectAsStateWithLifecycle()
     val diagnosticLogs by viewModel.diagnosticLogs.collectAsStateWithLifecycle()
     val verificationChecks by viewModel.verificationChecks.collectAsStateWithLifecycle()
+    val crashReports by viewModel.crashReports.collectAsStateWithLifecycle()
 
     val selectedDevice = devices.firstOrNull { it.id == selectedDeviceId } ?: devices.firstOrNull()
     val appsForSelectedDevice = apps.filter { it.deviceId == selectedDevice?.id }
@@ -96,10 +106,10 @@ fun DroidSpaceApp(viewModel: DroidSpaceViewModel = viewModel()) {
     }
 
     val topLevelTabs = listOf(
-        Triple(Routes.DASHBOARD, "Dashboard", Icons.Filled.Dashboard to Icons.Outlined.Dashboard),
+        Triple(Routes.DASHBOARD, "Home", Icons.Filled.Dashboard to Icons.Outlined.Dashboard),
         Triple(Routes.DEVICE_MANAGER, "Devices", Icons.Filled.PhoneAndroid to Icons.Outlined.PhoneAndroid),
         Triple(Routes.APP_LAUNCHER, "Apps", Icons.Filled.Apps to Icons.Outlined.Apps),
-        Triple(Routes.HARDWARE_CONFIG, "Hardware", Icons.Filled.Sensors to Icons.Outlined.Sensors)
+        Triple(Routes.HARDWARE_CONFIG, "Camera", Icons.Filled.CameraAlt to Icons.Outlined.CameraAlt)
     )
     val showTopLevelNav = currentRoute in topLevelTabs.map { it.first }
 
@@ -121,26 +131,39 @@ fun DroidSpaceApp(viewModel: DroidSpaceViewModel = viewModel()) {
             }
 
             Scaffold(
+                containerColor = MaterialTheme.colorScheme.background,
                 snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
                 bottomBar = {
                     if (showTopLevelNav && !useRail) {
-                        NavigationBar(
-                            modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars)
-                        ) {
-                            topLevelTabs.forEach { (route, label, icons) ->
-                                val selected = currentRoute == route
-                                NavigationBarItem(
-                                    selected = selected,
-                                    onClick = { navigateTab(route) },
-                                    icon = {
-                                        Icon(
-                                            imageVector = if (selected) icons.first else icons.second,
-                                            contentDescription = label
-                                        )
-                                    },
-                                    label = { Text(label) },
-                                    modifier = Modifier.testTag("nav_tab_$route")
-                                )
+                        Column {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            NavigationBar(
+                                containerColor = MaterialTheme.colorScheme.surface,
+                                tonalElevation = 0.dp,
+                                modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars)
+                            ) {
+                                topLevelTabs.forEach { (route, label, icons) ->
+                                    val selected = currentRoute == route
+                                    NavigationBarItem(
+                                        selected = selected,
+                                        onClick = { navigateTab(route) },
+                                        icon = {
+                                            Icon(
+                                                imageVector = if (selected) icons.first else icons.second,
+                                                contentDescription = label
+                                            )
+                                        },
+                                        label = { Text(label) },
+                                        colors = NavigationBarItemDefaults.colors(
+                                            selectedIconColor = MaterialTheme.colorScheme.primary,
+                                            selectedTextColor = MaterialTheme.colorScheme.primary,
+                                            indicatorColor = MaterialTheme.colorScheme.primaryContainer,
+                                            unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                        ),
+                                        modifier = Modifier.testTag("nav_tab_$route")
+                                    )
+                                }
                             }
                         }
                     }
@@ -152,7 +175,7 @@ fun DroidSpaceApp(viewModel: DroidSpaceViewModel = viewModel()) {
                         .padding(innerPadding)
                 ) {
                     if (showTopLevelNav && useRail) {
-                        NavigationRail {
+                        NavigationRail(containerColor = MaterialTheme.colorScheme.surface) {
                             topLevelTabs.forEach { (route, label, icons) ->
                                 val selected = currentRoute == route
                                 NavigationRailItem(
@@ -173,7 +196,22 @@ fun DroidSpaceApp(viewModel: DroidSpaceViewModel = viewModel()) {
                     Box(modifier = Modifier.weight(1f)) {
                         NavHost(
                             navController = navController,
-                            startDestination = Routes.DASHBOARD
+                            startDestination = Routes.DASHBOARD,
+                            enterTransition = {
+                                fadeIn(animationSpec = tween(220)) +
+                                    slideInHorizontally(animationSpec = tween(220)) { it / 20 }
+                            },
+                            exitTransition = {
+                                fadeOut(animationSpec = tween(160))
+                            },
+                            popEnterTransition = {
+                                fadeIn(animationSpec = tween(220)) +
+                                    slideInHorizontally(animationSpec = tween(220)) { -it / 20 }
+                            },
+                            popExitTransition = {
+                                fadeOut(animationSpec = tween(160)) +
+                                    slideOutHorizontally(animationSpec = tween(160)) { it / 20 }
+                            }
                         ) {
                             composable(Routes.DASHBOARD) {
                                 DashboardScreen(
@@ -181,6 +219,7 @@ fun DroidSpaceApp(viewModel: DroidSpaceViewModel = viewModel()) {
                                     apps = apps,
                                     hostCapabilities = hostCaps,
                                     storageUsageMap = storageMap,
+                                    crashCount = crashReports.size,
                                     onToggleDevice = viewModel::toggleDeviceRunning,
                                     onSelectAndLaunchDevice = { profile ->
                                         viewModel.selectDevice(profile.id)
@@ -254,11 +293,15 @@ fun DroidSpaceApp(viewModel: DroidSpaceViewModel = viewModel()) {
                                     devices = devices,
                                     selectedDevice = selectedDevice,
                                     appsForDevice = appsForSelectedDevice,
+                                    crashReports = crashReports,
+                                    hostCapabilities = hostCaps,
                                     onSelectDevice = viewModel::selectDevice,
                                     onLaunchBuiltInProbe = viewModel::launchBuiltInProbe,
                                     onLaunchApp = viewModel::launchApp,
                                     onImportApk = { navController.navigate(Routes.APK_IMPORTER) },
-                                    onManageInstalled = { navController.navigate(Routes.INSTALLED_APPS) }
+                                    onManageInstalled = { navController.navigate(Routes.INSTALLED_APPS) },
+                                    onOpenDiagnostics = { navController.navigate(Routes.DIAGNOSTICS) },
+                                    onNotifyStatus = viewModel::notifyStatus
                                 )
                             }
 
@@ -266,11 +309,14 @@ fun DroidSpaceApp(viewModel: DroidSpaceViewModel = viewModel()) {
                                 InstalledAppsScreen(
                                     devices = devices,
                                     apps = apps,
+                                    crashReports = crashReports,
+                                    hostCapabilities = hostCaps,
                                     onLaunchApp = viewModel::launchApp,
                                     onStopApp = viewModel::stopApp,
                                     onCloneInstance = viewModel::cloneAppInstance,
                                     onUninstallApp = viewModel::uninstallApp,
                                     onImportApk = { navController.navigate(Routes.APK_IMPORTER) },
+                                    onNotifyStatus = viewModel::notifyStatus,
                                     onBack = { navController.popBackStack() }
                                 )
                             }
@@ -323,10 +369,15 @@ fun DroidSpaceApp(viewModel: DroidSpaceViewModel = viewModel()) {
 
                             composable(Routes.DIAGNOSTICS) {
                                 DiagnosticsScreen(
+                                    crashReports = crashReports,
+                                    hostCapabilities = hostCaps,
                                     samsungMatrix = viewModel.buildSamsungCameraMatrix(verificationChecks),
                                     platformMatrix = viewModel.buildPlatformCompatibilityMatrix(verificationChecks),
                                     logs = diagnosticLogs,
+                                    onRefreshCrashReports = viewModel::refreshCrashReports,
+                                    onClearCrashReport = viewModel::clearCrashReport,
                                     onClearLogs = viewModel::clearLogs,
+                                    onNotifyStatus = viewModel::notifyStatus,
                                     onBack = { navController.popBackStack() }
                                 )
                             }

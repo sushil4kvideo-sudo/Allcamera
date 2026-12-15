@@ -682,6 +682,34 @@ class DroidSpaceCoreTest {
         assertEquals("androidx.startup", parsedProv.metaData.getString("androidx.startup.test"))
     }
 
+    @Test
+    fun `crash diagnosis formats AI report and reads last_crash file from sandbox data`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = DroidSpaceRepository(context)
+        val profile = DeviceProfilePresets.defaultSeedProfiles().first()
+        val (uri, report) = repo.inspectBundledSampleGuestApk().getOrThrow()
+        val installed = repo.installApkToDevice(profile, uri, report).getOrThrow()
+
+        val crashFile = File(installed.dataDir, "last_crash.txt")
+        crashFile.writeText(
+            "Thread: main\njava.lang.NoClassDefFoundError: Failed resolution of: Lcom/samsung/android/camera/core/SemCamera;\n\tat com.sec.android.app.camera.Camera.onCreate(Camera.java:42)"
+        )
+
+        val reports = repo.loadCrashReports(listOf(installed), listOf(profile))
+        assertTrue(reports.isNotEmpty())
+        val parsed = reports.first { it.id == installed.id }
+        assertTrue(parsed.errorHeadline.contains("NoClassDefFoundError"))
+
+        val aiText = com.example.core.model.CrashDiagnosisFormatter.formatForAi(parsed)
+        assertTrue(aiText.contains("=== DROID SPACE CRASH DIAGNOSIS ==="))
+        assertTrue(aiText.contains(installed.packageName))
+        assertTrue(aiText.contains("SemCamera"))
+        assertTrue(aiText.contains("--- Prompt for AI ---"))
+
+        repo.clearCrashReport(installed.dataDir, installed.id, false)
+        assertFalse(crashFile.exists())
+    }
+
     private sealed interface SyntheticTag {
         data class Start(val name: String, val attrs: List<Triple<Int, Int, Int>>) : SyntheticTag
         data class End(val name: String) : SyntheticTag

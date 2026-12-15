@@ -1,7 +1,11 @@
 package com.example.ui.screens
 
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -29,17 +33,15 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.DeveloperBoard
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.FolderSpecial
-import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Security
-import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Storage
@@ -59,7 +61,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -69,14 +70,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -92,10 +87,11 @@ import com.example.ui.components.DroidSpaceTopBar
 import com.example.ui.components.MetricChip
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatusPill
+import com.example.ui.components.creamCardBorder
 import com.example.ui.components.formatBytes
 import java.util.UUID
 
-// 1. DASHBOARD SCREEN
+// 1. DASHBOARD SCREEN (Minimal Cream White & Brown)
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DashboardScreen(
@@ -103,6 +99,7 @@ fun DashboardScreen(
     apps: List<VirtualAppInfo>,
     hostCapabilities: HostCapabilities,
     storageUsageMap: Map<String, VirtualStorageUsage>,
+    crashCount: Int = 0,
     onToggleDevice: (VirtualDeviceProfile) -> Unit,
     onSelectAndLaunchDevice: (VirtualDeviceProfile) -> Unit,
     onNavigateRoute: (String) -> Unit
@@ -110,16 +107,23 @@ fun DashboardScreen(
     val runningCount = devices.count { it.isRunning }
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             DroidSpaceTopBar(
                 title = "Droid Space",
                 subtitle = "${hostCapabilities.hostManufacturer} ${hostCapabilities.hostModel} • Android ${hostCapabilities.hostRelease}",
                 actions = {
                     IconButton(
+                        onClick = { onNavigateRoute(Routes.DIAGNOSTICS) },
+                        modifier = Modifier.testTag("dashboard_diagnosis_button")
+                    ) {
+                        Icon(Icons.Default.BugReport, contentDescription = "Crash Diagnosis")
+                    }
+                    IconButton(
                         onClick = { onNavigateRoute(Routes.SETTINGS) },
                         modifier = Modifier.testTag("dashboard_settings_button")
                     ) {
-                        Icon(Icons.Default.Settings, contentDescription = "Advanced Settings")
+                        Icon(Icons.Default.Settings, contentDescription = "Settings")
                     }
                 }
             )
@@ -140,117 +144,77 @@ fun DashboardScreen(
                 .fillMaxSize()
                 .padding(padding),
             contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            item {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(176.dp)
-                        .clip(RoundedCornerShape(22.dp))
-                ) {
-                    Image(
-                        painter = painterResource(id = R.drawable.img_droidspace_hero_1797263663769),
-                        contentDescription = stringResource(R.string.cd_hero_banner),
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(
-                                Brush.verticalGradient(
-                                    listOf(
-                                        Color.Black.copy(alpha = 0.20f),
-                                        Color(0xFF0B0F17).copy(alpha = 0.88f)
-                                    )
-                                )
-                            )
-                            .padding(18.dp),
-                        contentAlignment = Alignment.BottomStart
-                    ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            StatusPill(
-                                text = "NO-ROOT COMPATIBILITY CONTAINER • $runningCount ACTIVE",
-                                containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.9f),
-                                contentColor = MaterialTheme.colorScheme.primary
-                            )
-                            Text(
-                                text = "Isolated Virtual Android Environments",
-                                style = MaterialTheme.typography.headlineSmall,
-                                color = Color.White
-                            )
-                            Text(
-                                text = "ARM64 ${hostCapabilities.supportedAbis.firstOrNull() ?: "arm64-v8a"} • Host RAM ${hostCapabilities.availableRamMb}/${hostCapabilities.totalRamMb} MB free",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = Color(0xFFCBD5E1)
-                            )
-                        }
-                    }
-                }
-            }
-
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    MetricChip(
-                        label = "DEVICES",
-                        value = "${devices.size} Profiles",
-                        modifier = Modifier.weight(1f)
-                    )
-                    MetricChip(
-                        label = "VIRTUAL APPS",
-                        value = "${apps.size} Installed",
-                        modifier = Modifier.weight(1f)
-                    )
-                    MetricChip(
-                        label = "PROCESS RAM",
-                        value = "${hostCapabilities.appProcessRamUsedMb} MB",
-                        modifier = Modifier.weight(1f)
-                    )
+                    MetricChip("DEVICES", "${devices.size}", Modifier.weight(1f))
+                    MetricChip("APPS", "${apps.size}", Modifier.weight(1f))
+                    MetricChip("ACTIVE", "$runningCount", Modifier.weight(1f))
                 }
             }
 
-            item {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    shape = RoundedCornerShape(16.dp)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+            if (crashCount > 0) {
+                item {
+                    AnimatedVisibility(
+                        visible = crashCount > 0,
+                        enter = fadeIn(),
+                        exit = fadeOut()
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Icon(Icons.Default.Memory, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                            Text("Host & AVF Virtualization Probe", style = MaterialTheme.typography.titleMedium)
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onNavigateRoute(Routes.DIAGNOSTICS) },
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                            shape = RoundedCornerShape(16.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(
+                                        Icons.Default.BugReport,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.error
+                                    )
+                                    Text(
+                                        text = "$crashCount crash log(s) ready to copy for AI",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.onErrorContainer
+                                    )
+                                }
+                                Text(
+                                    text = "Open",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
                         }
-                        Text(
-                            text = hostCapabilities.avfSummary,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
                     }
                 }
             }
 
             item {
-                SectionHeader(
-                    title = "Control Modules",
-                    subtitle = "Direct access to every Droid Space subsystem",
-                    icon = Icons.Default.DeveloperBoard
-                )
-                Spacer(Modifier.height(8.dp))
                 val shortcuts = listOf(
-                    Triple("APK Importer", Icons.Default.FileDownload, Routes.APK_IMPORTER),
-                    Triple("App Launcher", Icons.Default.Apps, Routes.APP_LAUNCHER),
-                    Triple("Installed Apps", Icons.Default.FolderSpecial, Routes.INSTALLED_APPS),
-                    Triple("Storage Manager", Icons.Default.Storage, Routes.STORAGE_MANAGER),
+                    Triple("Import APK", Icons.Default.FileDownload, Routes.APK_IMPORTER),
+                    Triple("Launcher", Icons.Default.Apps, Routes.APP_LAUNCHER),
+                    Triple("Camera", Icons.Default.CameraAlt, Routes.HARDWARE_CONFIG),
+                    Triple("Diagnosis", Icons.Default.BugReport, Routes.DIAGNOSTICS),
+                    Triple("Installed", Icons.Default.FolderSpecial, Routes.INSTALLED_APPS),
+                    Triple("Storage", Icons.Default.Storage, Routes.STORAGE_MANAGER),
                     Triple("Permissions", Icons.Default.Security, Routes.PERMISSION_MANAGER),
-                    Triple("Hardware Lab", Icons.Default.Sensors, Routes.HARDWARE_CONFIG),
-                    Triple("Diagnostics", Icons.Default.BugReport, Routes.DIAGNOSTICS),
-                    Triple("Backup & Restore", Icons.Default.Backup, Routes.BACKUP_RESTORE)
+                    Triple("Backup", Icons.Default.Backup, Routes.BACKUP_RESTORE)
                 )
                 FlowRow(
                     modifier = Modifier.fillMaxWidth(),
@@ -266,7 +230,8 @@ fun DashboardScreen(
                                 .clip(RoundedCornerShape(14.dp))
                                 .clickable { onNavigateRoute(route) }
                                 .testTag("shortcut_${route}"),
-                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            color = MaterialTheme.colorScheme.surface,
+                            border = creamCardBorder(),
                             shape = RoundedCornerShape(14.dp)
                         ) {
                             Row(
@@ -274,8 +239,18 @@ fun DashboardScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                                Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Icon(
+                                    icon,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    label,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                         }
                     }
@@ -285,7 +260,6 @@ fun DashboardScreen(
             item {
                 SectionHeader(
                     title = "Virtual Devices",
-                    subtitle = "Start, inspect, or launch apps inside isolated profiles",
                     icon = Icons.Default.PhoneAndroid
                 )
             }
@@ -318,8 +292,10 @@ fun VirtualDeviceDashboardCard(
     Card(
         modifier = Modifier
             .fillMaxWidth()
+            .animateContentSize(animationSpec = spring(stiffness = Spring.StiffnessMediumLow))
             .testTag("device_card_${profile.id}"),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = creamCardBorder(),
         shape = RoundedCornerShape(18.dp)
     ) {
         Column(
@@ -334,7 +310,7 @@ fun VirtualDeviceDashboardCard(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(profile.name, style = MaterialTheme.typography.titleLarge)
                     Text(
-                        text = "${profile.manufacturer} ${profile.model} • Android ${profile.androidVersion} (API ${profile.apiLevel})",
+                        text = "${profile.manufacturer} ${profile.model} • Android ${profile.androidVersion}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -350,9 +326,9 @@ fun VirtualDeviceDashboardCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                MetricChip("DISPLAY", "${profile.screenWidthPx}x${profile.screenHeightPx} @ ${profile.densityDpi}dpi", Modifier.weight(1f))
-                MetricChip("RAM QUOTA", "${profile.ramAllocationMb} MB", Modifier.weight(0.75f))
-                MetricChip("STORAGE", formatBytes(storageUsage?.totalBytes ?: 0L), Modifier.weight(0.85f))
+                MetricChip("DISPLAY", "${profile.screenWidthPx}x${profile.screenHeightPx}", Modifier.weight(1f))
+                MetricChip("RAM", "${profile.ramAllocationMb} MB", Modifier.weight(0.75f))
+                MetricChip("USED", formatBytes(storageUsage?.totalBytes ?: 0L), Modifier.weight(0.85f))
             }
 
             val quotaBytes = (storageUsage?.quotaBytes ?: (profile.storageQuotaMb * 1024L * 1024L)).coerceAtLeast(1L)
@@ -430,10 +406,11 @@ fun DeviceManagerScreen(
     onOpenStorage: (VirtualDeviceProfile) -> Unit
 ) {
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             DroidSpaceTopBar(
                 title = "Virtual Device Manager",
-                subtitle = "${devices.size} isolated profiles configured"
+                subtitle = "${devices.size} profiles"
             )
         },
         floatingActionButton = {
@@ -456,9 +433,8 @@ fun DeviceManagerScreen(
                 contentAlignment = Alignment.Center
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Icon(Icons.Default.PhoneAndroid, contentDescription = null, modifier = Modifier.size(48.dp), tint = MaterialTheme.colorScheme.primary)
-                    Text("No Virtual Devices Yet", style = MaterialTheme.typography.titleLarge)
-                    Text("Create a Samsung, Pixel, OPPO, OnePlus, Xiaomi, or custom Android profile.", style = MaterialTheme.typography.bodyMedium)
+                    Icon(Icons.Default.PhoneAndroid, contentDescription = null, modifier = Modifier.size(44.dp), tint = MaterialTheme.colorScheme.primary)
+                    Text("No Virtual Devices", style = MaterialTheme.typography.titleLarge)
                     Button(onClick = onCreateDevice) { Text("Create Device") }
                 }
             }
@@ -475,6 +451,7 @@ fun DeviceManagerScreen(
                     val appCount = apps.count { it.deviceId == profile.id }
                     Card(
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        border = creamCardBorder(),
                         shape = RoundedCornerShape(18.dp)
                     ) {
                         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -486,14 +463,9 @@ fun DeviceManagerScreen(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(profile.name, style = MaterialTheme.typography.titleLarge)
                                     Text(
-                                        "${profile.vendor.displayName} • ${profile.brand}/${profile.model} (${profile.deviceCodename})",
+                                        "${profile.brand}/${profile.model} • API ${profile.apiLevel} • ${formatBytes(usage?.totalBytes ?: 0L)}",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                    Text(
-                                        "Folder: DroidSpace/Devices/${profile.storageFolderName}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.primary
                                     )
                                 }
                                 StatusPill(
@@ -502,12 +474,6 @@ fun DeviceManagerScreen(
                                     contentColor = if (profile.isRunning) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
-
-                            Text(
-                                "API ${profile.apiLevel} (Android ${profile.androidVersion}) • ${profile.screenWidthPx}x${profile.screenHeightPx} (${profile.densityDpi} dpi) • ${formatBytes(usage?.totalBytes ?: 0L)} used",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
 
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -570,10 +536,10 @@ fun CreateDeviceScreen(
     var storageMb by remember { mutableStateOf(selectedTemplate.storageQuotaMb.toString()) }
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             DroidSpaceTopBar(
                 title = "Create Virtual Device",
-                subtitle = "Manufacturer presets & custom builder",
                 showBack = true,
                 onBack = onBack
             )
@@ -587,7 +553,7 @@ fun CreateDeviceScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text("Device Preset Templates", style = MaterialTheme.typography.titleMedium)
+            Text("Presets", style = MaterialTheme.typography.titleMedium)
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -619,9 +585,9 @@ fun CreateDeviceScreen(
                     selected = vendor == DevicePresetVendor.CUSTOM,
                     onClick = {
                         vendor = DevicePresetVendor.CUSTOM
-                        name = "Custom Android 16 Device"
+                        name = "Custom Device"
                     },
-                    label = { Text("Custom Builder") }
+                    label = { Text("Custom") }
                 )
             }
 
@@ -667,7 +633,7 @@ fun CreateDeviceScreen(
                     .minimumInteractiveComponentSize()
                     .testTag("save_new_device_button")
             ) {
-                Text("Create Virtual Device Profile")
+                Text("Create Device")
             }
         }
     }
@@ -721,6 +687,7 @@ fun ProfileEditorScreen(
     }
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             DroidSpaceTopBar(
                 title = "Profile Editor",
@@ -756,12 +723,13 @@ fun ProfileEditorScreen(
 
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = creamCardBorder(),
                 shape = RoundedCornerShape(16.dp)
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Icon(Icons.Default.VerifiedUser, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                        Text("Virtualized Identity & Security Boundary", style = MaterialTheme.typography.titleMedium)
+                        Text("Identity Properties", style = MaterialTheme.typography.titleMedium)
                     }
                     previewMap.forEach { (k, v) ->
                         Text("$k = $v", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -795,7 +763,7 @@ fun ProfileEditorScreen(
                     .minimumInteractiveComponentSize()
                     .testTag("save_edited_profile_button")
             ) {
-                Text("Save Profile Changes")
+                Text("Save Changes")
             }
         }
     }
@@ -824,11 +792,11 @@ private fun ProfileFormFields(
     }
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedTextField(value = model, onValueChange = onModelChange, label = { Text("Model") }, modifier = Modifier.weight(1f))
-        OutlinedTextField(value = codename, onValueChange = onCodenameChange, label = { Text("Device Codename") }, modifier = Modifier.weight(1f))
+        OutlinedTextField(value = codename, onValueChange = onCodenameChange, label = { Text("Codename") }, modifier = Modifier.weight(1f))
     }
     OutlinedTextField(value = fingerprint, onValueChange = onFingerprintChange, label = { Text("Build Fingerprint") }, modifier = Modifier.fillMaxWidth())
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedTextField(value = androidVersion, onValueChange = onAndroidVersionChange, label = { Text("Android Release") }, modifier = Modifier.weight(1f))
+        OutlinedTextField(value = androidVersion, onValueChange = onAndroidVersionChange, label = { Text("Android") }, modifier = Modifier.weight(1f))
         OutlinedTextField(value = apiLevel, onValueChange = onApiLevelChange, label = { Text("API Level") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.weight(1f))
     }
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -837,7 +805,7 @@ private fun ProfileFormFields(
         OutlinedTextField(value = densityDpi, onValueChange = onDensityChange, label = { Text("DPI") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.weight(1f))
     }
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedTextField(value = ramMb, onValueChange = onRamChange, label = { Text("RAM Quota (MB)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.weight(1f))
-        OutlinedTextField(value = storageMb, onValueChange = onStorageChange, label = { Text("Storage Quota (MB)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.weight(1f))
+        OutlinedTextField(value = ramMb, onValueChange = onRamChange, label = { Text("RAM (MB)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.weight(1f))
+        OutlinedTextField(value = storageMb, onValueChange = onStorageChange, label = { Text("Storage (MB)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.weight(1f))
     }
 }

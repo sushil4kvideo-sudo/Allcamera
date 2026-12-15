@@ -254,28 +254,53 @@ class VirtualInstrumentation(
     private fun renderInlineCrashView(activity: Activity, runtime: LoadedGuestRuntime, msg: String) {
         runCatching {
             val root = android.widget.ScrollView(appContext).apply {
-                setBackgroundColor(android.graphics.Color.parseColor("#0A0F1A"))
+                setBackgroundColor(android.graphics.Color.parseColor("#FAF6F0"))
             }
             val col = android.widget.LinearLayout(appContext).apply {
                 orientation = android.widget.LinearLayout.VERTICAL
                 setPadding(48, 96, 48, 48)
             }
             val title = android.widget.TextView(appContext).apply {
-                text = "GUEST CRASH RECOVERY (${runtime.appInfo.appName})"
-                textSize = 16f
-                setTextColor(android.graphics.Color.parseColor("#F87171"))
+                text = "CRASH DIAGNOSIS (${runtime.appInfo.appName})"
+                textSize = 17f
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                setTextColor(android.graphics.Color.parseColor("#B33A2E"))
             }
-            val body = android.widget.TextView(appContext).apply {
-                text = msg.take(2500)
-                textSize = 12f
-                setTextColor(android.graphics.Color.parseColor("#E2E8F0"))
-                setPadding(0, 24, 0, 24)
+            val copyReport = com.example.core.model.CrashDiagnosisFormatter.formatForAi(
+                com.example.core.model.CrashDiagnosisReport(
+                    id = runtime.appInfo.id,
+                    appName = runtime.appInfo.appName,
+                    packageName = runtime.appInfo.packageName,
+                    deviceProfileName = runtime.profile.name,
+                    virtualDeviceModel = "${runtime.profile.manufacturer} ${runtime.profile.model}",
+                    errorHeadline = com.example.core.model.CrashDiagnosisFormatter.extractHeadline(msg),
+                    stackTrace = msg,
+                    missingDeps = runtime.appInfo.missingFrameworkDeps,
+                    dataDir = runtime.dataDir.absolutePath
+                )
+            )
+            val copyBtn = android.widget.Button(appContext).apply {
+                text = "Copy Error Log for AI"
+                setBackgroundColor(android.graphics.Color.parseColor("#6F4E37"))
+                setTextColor(android.graphics.Color.WHITE)
+                setOnClickListener {
+                    val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                    cm?.setPrimaryClip(android.content.ClipData.newPlainText("DroidSpace Crash Diagnosis", copyReport))
+                    text = "Copied for AI"
+                }
             }
             val closeBtn = android.widget.Button(appContext).apply {
                 text = "Close"
                 setOnClickListener { activity.finish() }
             }
+            val body = android.widget.TextView(appContext).apply {
+                text = msg.take(3500)
+                textSize = 12f
+                setTextColor(android.graphics.Color.parseColor("#231914"))
+                setPadding(0, 24, 0, 24)
+            }
             col.addView(title)
+            col.addView(copyBtn)
             col.addView(closeBtn)
             col.addView(body)
             root.addView(col)

@@ -11,6 +11,7 @@ import com.example.core.data.VirtualPermissionEntity
 import com.example.core.model.ApkInspectionReport
 import com.example.core.model.CompatibilityMatrixItem
 import com.example.core.model.CompatibilityStatus
+import com.example.core.model.CrashDiagnosisReport
 import com.example.core.model.DiagnosticLogEntry
 import com.example.core.model.HardwareBridgeConfig
 import com.example.core.model.HostCapabilities
@@ -105,6 +106,9 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
     private val _isMicMonitoring = MutableStateFlow(false)
     val isMicMonitoring: StateFlow<Boolean> = _isMicMonitoring.asStateFlow()
 
+    private val _crashReports = MutableStateFlow<List<CrashDiagnosisReport>>(emptyList())
+    val crashReports: StateFlow<List<CrashDiagnosisReport>> = _crashReports.asStateFlow()
+
     init {
         viewModelScope.launch {
             repo.ensureSeedDevices()
@@ -114,9 +118,34 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                 }
                 _storageUsageMap.value = repo.computeStorageUsage(list)
                 _hostCapabilities.value = AvfBackendProbe.probeHostCapabilities(getApplication())
+                refreshCrashReports()
+            }
+        }
+        viewModelScope.launch {
+            apps.collect {
+                refreshCrashReports()
             }
         }
         refreshHardwareInventory()
+    }
+
+    fun refreshCrashReports() {
+        viewModelScope.launch {
+            _crashReports.value = repo.loadCrashReports(apps.value, devices.value)
+        }
+    }
+
+    fun clearCrashReport(report: CrashDiagnosisReport) {
+        viewModelScope.launch {
+            val running = apps.value.firstOrNull { it.id == report.id }?.isRunning ?: false
+            repo.clearCrashReport(report.dataDir, report.id, running)
+            refreshCrashReports()
+            _statusBanner.value = "Cleared crash log for ${report.appName}"
+        }
+    }
+
+    fun notifyStatus(message: String) {
+        _statusBanner.value = message
     }
 
     fun selectDevice(deviceId: String) {

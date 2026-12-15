@@ -5,6 +5,8 @@ import android.net.Uri
 import com.example.backup.BackupRestoreManager
 import com.example.core.model.ApkInspectionReport
 import com.example.core.model.CompatibilityStatus
+import com.example.core.model.CrashDiagnosisFormatter
+import com.example.core.model.CrashDiagnosisReport
 import com.example.core.model.DiagnosticLogEntry
 import com.example.core.model.VirtualAppInfo
 import com.example.core.model.VirtualDeviceProfile
@@ -320,6 +322,23 @@ class DroidSpaceRepository(private val context: Context) {
 
     suspend fun clearDiagnosticLogs() = withContext(Dispatchers.IO) {
         logDao.clearLogs()
+    }
+
+    suspend fun loadCrashReports(
+        apps: List<VirtualAppInfo>,
+        devices: List<VirtualDeviceProfile>
+    ): List<CrashDiagnosisReport> = withContext(Dispatchers.IO) {
+        val deviceMap = devices.associateBy { it.id }
+        apps.mapNotNull { app ->
+            CrashDiagnosisFormatter.buildReportFromApp(app, deviceMap[app.deviceId])
+        }.sortedByDescending { it.timestampMs }
+    }
+
+    suspend fun clearCrashReport(dataDir: String, appId: String, isRunning: Boolean) = withContext(Dispatchers.IO) {
+        if (dataDir.isNotBlank()) {
+            runCatching { File(dataDir, "last_crash.txt").delete() }
+        }
+        appDao.updateRunState(appId, isRunning, System.currentTimeMillis(), null)
     }
 
     private fun readCrashLogIfPresent(app: VirtualAppInfo): String? {
