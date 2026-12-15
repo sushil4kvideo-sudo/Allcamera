@@ -33,8 +33,12 @@ object VirtualServiceManager {
     ): ComponentName? {
         val classLoader = guestContext.classLoader
         val service = runningServices.getOrPut(serviceClassName) {
-            val clazz = classLoader.loadClass(serviceClassName)
-            val instance = clazz.getDeclaredConstructor().newInstance() as android.app.Service
+            val instance = GuestAppComponentFactory.instantiateService(
+                factory = guestContext.guestComponentFactory,
+                classLoader = classLoader,
+                className = serviceClassName,
+                intent = intent
+            )
             val attachMethod = android.app.Service::class.java.declaredMethods.firstOrNull {
                 it.name == "attach"
             }
@@ -130,7 +134,13 @@ object VirtualBroadcastRouter {
         val targetClass = intent.component?.className
         if (!targetClass.isNullOrBlank() && targetClass in manifestReceivers) {
             runCatching {
-                val r = classLoader.loadClass(targetClass).getDeclaredConstructor().newInstance() as BroadcastReceiver
+                val factory = (senderContext as? VirtualContextWrapper)?.guestComponentFactory
+                val r = GuestAppComponentFactory.instantiateReceiver(
+                    factory = factory,
+                    classLoader = classLoader,
+                    className = targetClass,
+                    intent = intent
+                )
                 r.onReceive(senderContext, intent)
                 delivered++
             }
@@ -322,9 +332,11 @@ object VirtualContentProviderHost {
             // Mark the attempt before loadClass()/constructor/attachInfo() can run guest code.
             attempts[attemptKey] = ProviderAttempt(inProgress = true)
             try {
-                val provider = classLoader.loadClass(className)
-                    .getDeclaredConstructor()
-                    .newInstance() as ContentProvider
+                val provider = GuestAppComponentFactory.instantiateProvider(
+                    factory = guestContext.guestComponentFactory,
+                    classLoader = classLoader,
+                    className = className
+                )
 
                 val parsed = parsedProviders?.firstOrNull {
                     it.name == className && (it.authority == authority || it.authority.isNullOrBlank())
