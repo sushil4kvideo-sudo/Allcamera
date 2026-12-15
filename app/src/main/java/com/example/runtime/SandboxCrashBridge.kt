@@ -172,6 +172,46 @@ object SandboxCrashBridge {
         val resolvedPkg = appInfo?.packageName ?: fallbackPackageName
         val resolvedName = appInfo?.appName ?: fallbackAppName
         val mediaDir = resolveDeviceMediaDir(caller, profile, appInfo?.dataDir)
+        // The original Samsung Camera package is never eligible for Droid Space's generic
+        // Camera2 bridge. A bridge would replace the OEM Samsung UI with a different app.
+        // Try the genuine host-installed Samsung Camera once more from the recovery path;
+        // if unavailable, keep the diagnostic screen instead of silently substituting UI.
+        if (SamsungCameraStartupRecovery.isSamsungCameraPackage(resolvedPkg)) {
+            val official = SamsungCameraStartupRecovery.resolveOfficialHostCameraLaunch(
+                caller.applicationContext
+            )
+            val officialIntent = official.launchIntent
+            if (officialIntent != null) {
+                val launched = runCatching {
+                    caller.startActivity(officialIntent)
+                    clearPendingCrash(caller)
+                    true
+                }.getOrDefault(false)
+                if (launched) return true
+            }
+            VirtualRuntimeRegistry.recordVerification(
+                caller.applicationContext,
+                "samsung_camera_guest_execution",
+                CompatibilityStatus.UNSUPPORTED,
+                official.diagnostic + " Camera2 fallback is intentionally disabled for the original Samsung Camera package."
+            )
+            val diagnosticIntent = Intent(caller, VirtualContainerActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                putExtra(VirtualContainerActivity.EXTRA_CRASH_ONLY_MESSAGE,
+                    official.diagnostic + " Original Samsung Camera was not replaced by Camera2 fallback.")
+                putExtra(VirtualContainerActivity.EXTRA_APP_NAME, resolvedName)
+                putExtra(VirtualContainerActivity.EXTRA_PACKAGE_NAME, resolvedPkg)
+                putExtra(VirtualContainerActivity.EXTRA_DEVICE_NAME, profile?.name ?: "Sandbox Device")
+                putExtra(VirtualContainerActivity.EXTRA_MANUFACTURER, profile?.manufacturer ?: android.os.Build.MANUFACTURER)
+                putExtra(VirtualContainerActivity.EXTRA_MODEL, profile?.model ?: android.os.Build.MODEL)
+            }
+            return runCatching {
+                caller.startActivity(diagnosticIntent)
+                clearPendingCrash(caller)
+                true
+            }.getOrDefault(false)
+        }
+
         val useCameraBridge = isCameraFallbackEligible(appInfo, errorText)
 
         if (useCameraBridge) {
