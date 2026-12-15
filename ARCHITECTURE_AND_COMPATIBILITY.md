@@ -48,7 +48,13 @@ Evaluated for non-Samsung Android 16 ARM64 hosts (e.g., Motorola moto g96 5G):
 
 ---
 
-## 5. Honest No-Root Security & Isolation Boundaries
+## 5. Runtime Launch Verification (Important)
+
+- **Static checks are not a launch guarantee**: the APK badge means only that archive, DEX/ABI, and known OEM dependency checks passed. It does not certify that a guest Activity can run.
+- **Activity hook is non-SDK**: guest Activity execution uses the private `ActivityThread.mInstrumentation` field. Android releases and OEM builds can block or change this hook. Droid Space now verifies installation before launching a guest and shows a diagnostic instead of proceeding through an incomplete manually attached Activity fallback.
+- **Runtime proof is separate**: an APK is only considered runtime-working after its guest Activity lifecycle is observed. App-specific framework, resource, service, provider, and native-library dependencies can still cause a statically valid APK to fail.
+
+## 6. Honest No-Root Security & Isolation Boundaries
 - **Compatibility Container, Not UID Isolation**: Because ordinary non-root apps share a single Linux UID across `:sandbox` and the main process, `:sandbox` isolates Java ClassLoaders, `VirtualContextWrapper` filesystem/SQLite/SharedPreferences paths, permissions, and crash containment, rather than kernel SELinux/Linux-UID VM boundaries.
 - **Read-Only Code Loading**: Extracted APKs, split APKs, and ARM64 `.so` files are marked `setReadOnly()` before loading to satisfy Android 14–16 DCL requirements.
 - **No Credential Forging**: `Build.VERSION.SDK_INT`, IMEI, verified boot state, and hardware-backed Keystore attestation remain genuine host values and are never forged.

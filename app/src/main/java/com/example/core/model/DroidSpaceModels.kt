@@ -20,7 +20,7 @@ enum class CompatibilityStatus(val label: String) {
 }
 
 enum class ApkCompatibilityVerdict(val label: String) {
-    COMPATIBLE("Compatible"),
+    COMPATIBLE("Static checks passed"),
     PARTIAL("Partial Compatibility"),
     MISSING_FRAMEWORK("Missing System Framework"),
     ABI_MISMATCH("32-bit / ABI Incompatible")

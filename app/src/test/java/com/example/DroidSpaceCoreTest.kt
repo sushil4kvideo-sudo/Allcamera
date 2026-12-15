@@ -244,6 +244,8 @@ class DroidSpaceCoreTest {
         assertTrue(report.requestedPermissions.contains(Manifest.permission.CAMERA))
         assertTrue(report.requestedPermissions.contains(Manifest.permission.VIBRATE))
         assertEquals(ApkCompatibilityVerdict.COMPATIBLE, report.verdict)
+        assertEquals("Static checks passed", report.verdict.label)
+        assertTrue(report.verdictReason.contains("Runtime launch is not verified"))
 
         // Install into two separate virtual devices and confirm default permission policies
         val devices = DeviceProfilePresets.defaultSeedProfiles()

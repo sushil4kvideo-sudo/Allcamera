@@ -169,7 +169,7 @@ class ApkParser(private val context: Context) {
             }
             else -> {
                 ApkCompatibilityVerdict.COMPATIBLE to
-                    "Standard ARM64/DEX package (${dexCount} DEX, ${manifestSummary?.activities?.size ?: 0} activities, ${manifestSummary?.services?.size ?: 0} services) ready for sandbox execution."
+                    "Static APK checks passed (${dexCount} DEX, ${manifestSummary?.activities?.size ?: 0} activities, ${manifestSummary?.services?.size ?: 0} services). Runtime launch is not verified; guest Activity execution still depends on Android framework hooks, app dependencies, and permissions."
             }
         }
 

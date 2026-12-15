@@ -137,24 +137,50 @@ class VirtualInstrumentation(
         @Volatile
         private var installed = false
 
+        @Volatile
+        private var lastInstallFailure: String? = null
+
+        fun installFailureReason(): String = lastInstallFailure
+            ?: "Android did not expose the required ActivityThread instrumentation hook."
+
         @SuppressLint("PrivateApi", "DiscouragedPrivateApi")
         fun installIfNeeded(context: Context): Boolean {
             if (installed) return true
-            return runCatching {
+
+            return try {
                 val atClass = Class.forName("android.app.ActivityThread")
                 val currentAtMethod = atClass.getDeclaredMethod("currentActivityThread")
                 currentAtMethod.isAccessible = true
-                val activityThread = currentAtMethod.invoke(null) ?: return false
+                val activityThread = currentAtMethod.invoke(null)
+                    ?: error("ActivityThread.currentActivityThread() returned null.")
 
-                val mInstField = atClass.getDeclaredField("mInstrumentation")
-                mInstField.isAccessible = true
-                val current = mInstField.get(activityThread) as Instrumentation
+                val instrumentationField = atClass.getDeclaredField("mInstrumentation")
+                instrumentationField.isAccessible = true
+                val current = instrumentationField.get(activityThread) as? Instrumentation
+                    ?: error("ActivityThread.mInstrumentation is null or unavailable.")
+
                 if (current !is VirtualInstrumentation) {
-                    mInstField.set(activityThread, VirtualInstrumentation(current, context.applicationContext))
+                    instrumentationField.set(
+                        activityThread,
+                        VirtualInstrumentation(current, context.applicationContext)
+                    )
                 }
+
+                check(instrumentationField.get(activityThread) is VirtualInstrumentation) {
+                    "Android did not retain the VirtualInstrumentation replacement."
+                }
+
+                lastInstallFailure = null
                 installed = true
                 true
-            }.getOrDefault(false)
+            } catch (failure: Throwable) {
+                // This is a non-SDK hook. OEM/Android releases may block it; never report success
+                // or continue into an invalid manually attached Activity when installation fails.
+                val root = generateSequence(failure) { it.cause }.last()
+                lastInstallFailure = "${root.javaClass.simpleName}: ${root.message ?: "No error message"}"
+                installed = false
+                false
+            }
         }
     }
 }

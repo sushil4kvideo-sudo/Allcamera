@@ -172,8 +172,33 @@ class VirtualContainerActivity : ComponentActivity() {
         }
 
         try {
-            val runtime = VirtualRuntimeRegistry.loadPackage(this, profile, resolvedAppInfo)
+            VirtualRuntimeRegistry.loadPackage(this, profile, resolvedAppInfo)
             val hookOk = VirtualInstrumentation.installIfNeeded(this)
+            if (!hookOk) {
+                val hookFailure = VirtualInstrumentation.installFailureReason()
+                val detail = "Guest Activity launch was stopped before creation because Android blocked or changed " +
+                    "the required ActivityThread instrumentation hook: $hookFailure"
+                VirtualRuntimeRegistry.recordVerification(
+                    applicationContext,
+                    "guest_activity_execution",
+                    CompatibilityStatus.UNSUPPORTED,
+                    "Launch blocked for ${resolvedAppInfo.packageName}: $detail"
+                )
+                showDiagnosticOrCrashScreen(
+                    appName = resolvedAppInfo.appName,
+                    packageName = resolvedAppInfo.packageName,
+                    profile = profile,
+                    isProbe = false,
+                    errorText = detail + "\n\nThe APK passed static inspection only. Runtime compatibility has not been verified.",
+                    traces = listOf(
+                        "[Runtime] Guest Activity was not created.",
+                        "[Hook] $hookFailure",
+                        "[Safety] Manual Activity field-copy fallback was not used because it cannot provide a valid Android Activity lifecycle."
+                    )
+                )
+                return
+            }
+
             val stubClass = VirtualRuntimeRegistry.nextStubClass()
             val launchIntent = Intent(this, stubClass).apply {
                 putExtra(VirtualRuntimeRegistry.EXTRA_TARGET_ACTIVITY, resolvedAppInfo.launchActivity)
