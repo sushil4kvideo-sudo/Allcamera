@@ -161,6 +161,40 @@ class VirtualContainerActivity : ComponentActivity() {
             compatibilityNotes = ""
         )
 
+        // Full-package Samsung Camera preflight: route before Application, ContentProviders,
+        // guest ClassLoader or Activity code can be initialized. A Samsung virtual profile is not
+        // evidence that the physical host has Samsung's framework.
+        val samsungPreflight = SamsungCameraStartupRecovery.preflight(resolvedAppInfo.packageName)
+        if (samsungPreflight.requiresCamera2Bridge) {
+            SamsungCameraStartupRecovery.clearExpectedPreflightCrashReport(dataDir)
+            VirtualRuntimeRegistry.recordVerification(
+                applicationContext,
+                "samsung_camera_guest_execution",
+                CompatibilityStatus.UNSUPPORTED,
+                "Original Samsung Camera APK was not started. ${samsungPreflight.diagnostic}"
+            )
+            val bridgeStarted = SandboxCrashBridge.launchRecoveryOrCameraBridge(
+                caller = this,
+                appInfo = resolvedAppInfo,
+                profile = profile,
+                fallbackAppName = resolvedAppInfo.appName,
+                fallbackPackageName = resolvedAppInfo.packageName,
+                errorText = samsungPreflight.diagnostic
+            )
+            if (!bridgeStarted) {
+                showDiagnosticOrCrashScreen(
+                    appName = resolvedAppInfo.appName,
+                    packageName = resolvedAppInfo.packageName,
+                    profile = profile,
+                    isProbe = false,
+                    errorText = "Samsung Camera is unsupported on this physical host and Camera2 Bridge could not be opened. ${samsungPreflight.diagnostic}",
+                    traces = listOf("Original guest Application/providers/Activity were not initialized.")
+                )
+            }
+            finish()
+            return
+        }
+
         if (resolvedAppInfo.launchActivity.isNullOrBlank()) {
             if (SandboxCrashBridge.isCameraPackage(resolvedAppInfo)) {
                 SandboxCrashBridge.launchRecoveryOrCameraBridge(
@@ -235,8 +269,19 @@ class VirtualContainerActivity : ComponentActivity() {
             } catch (t: Throwable) {
                 val cause = generateSequence(t) { it.cause }.last()
                 val crashMsg = "${cause::class.java.simpleName}: ${cause.message}\n\n${t.stackTraceToString().take(2400)}"
-                runCatching {
-                    File(dataDir, "last_crash.txt").writeText(t.stackTraceToString())
+                if (t is SamsungCameraUnsupportedHostException) {
+                    // This is a compatibility decision, not a guest crash. Never save it as last_crash.txt.
+                    SamsungCameraStartupRecovery.clearExpectedPreflightCrashReport(dataDir)
+                    VirtualRuntimeRegistry.recordVerification(
+                        applicationContext,
+                        "samsung_camera_guest_execution",
+                        CompatibilityStatus.UNSUPPORTED,
+                        t.message.orEmpty()
+                    )
+                } else {
+                    runCatching {
+                        File(dataDir, "last_crash.txt").writeText(t.stackTraceToString())
+                    }
                 }
                 if (SandboxCrashBridge.isCameraFallbackEligible(resolvedAppInfo, crashMsg)) {
                     SandboxCrashBridge.launchRecoveryOrCameraBridge(

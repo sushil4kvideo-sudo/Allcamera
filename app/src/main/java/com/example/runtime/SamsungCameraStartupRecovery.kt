@@ -62,6 +62,18 @@ object SamsungCameraStartupRecovery {
         samsungFrameworkPresent = samsungFrameworkPresent
     ).requiresCamera2Bridge
 
+    /**
+     * Removes only the old synthetic crash record created by the previous preflight-as-exception
+     * implementation. Genuine guest crashes are deliberately preserved.
+     */
+    fun clearExpectedPreflightCrashReport(dataDir: File): Boolean {
+        val crashFile = File(dataDir, "last_crash.txt")
+        if (!crashFile.isFile) return false
+        val content = runCatching { crashFile.readText() }.getOrNull() ?: return false
+        if (!content.contains(SamsungCameraUnsupportedHostException::class.java.simpleName)) return false
+        return runCatching { crashFile.delete() }.getOrDefault(false)
+    }
+
     private fun hasSamsungCameraFramework(): Boolean {
         val frameworkJars = listOf(
             "/system/framework/semcamera.jar",

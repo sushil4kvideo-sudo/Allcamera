@@ -591,6 +591,24 @@ class DroidSpaceCoreTest {
     }
 
     @Test
+    fun `Samsung preflight cleanup removes only synthetic compatibility crash records`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dataDir = File(context.cacheDir, "samsung_preflight_cleanup_test").apply { mkdirs() }
+        val crashFile = File(dataDir, "last_crash.txt")
+
+        crashFile.writeText(
+            "com.example.runtime.SamsungCameraUnsupportedHostException: Physical host is motorola/motorola"
+        )
+        assertTrue(SamsungCameraStartupRecovery.clearExpectedPreflightCrashReport(dataDir))
+        assertFalse(crashFile.exists())
+
+        crashFile.writeText("java.lang.IllegalStateException: genuine guest crash")
+        assertFalse(SamsungCameraStartupRecovery.clearExpectedPreflightCrashReport(dataDir))
+        assertTrue(crashFile.exists())
+        crashFile.delete()
+    }
+
+    @Test
     fun `manifest provider initializes successfully and is idempotent for one guest ClassLoader`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val profile = DeviceProfilePresets.defaultSeedProfiles().first()

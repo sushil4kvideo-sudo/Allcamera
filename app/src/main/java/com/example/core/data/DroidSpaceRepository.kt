@@ -214,13 +214,35 @@ class DroidSpaceRepository(private val context: Context) {
         }
         appDao.updateRunState(app.id, true, System.currentTimeMillis(), null)
         virtualEngine.launchApp(context, profile, app)
-        addDiagnosticLog(
-            deviceId = profile.id,
-            category = "Runtime",
-            title = "Launched ${app.appName} in :sandbox",
-            detail = "Profile=${profile.manufacturer} ${profile.model} (Target API ${profile.apiLevel}, Launcher=${app.launchActivity})",
-            status = CompatibilityStatus.WORKING
-        )
+
+        val samsungPreflight = com.example.runtime.SamsungCameraStartupRecovery.preflight(app.packageName)
+        if (samsungPreflight.requiresCamera2Bridge) {
+            // The container trampoline was opened, but the Samsung guest itself must remain stopped.
+            appDao.updateRunState(app.id, false, System.currentTimeMillis(), null)
+            val detail = "Original Samsung Camera guest was NOT launched. Routed to the native Camera2 " +
+                "compatibility bridge for virtual profile ${profile.name} (${profile.manufacturer} ${profile.model}). " +
+                samsungPreflight.diagnostic
+            recordVerification(
+                "samsung_camera_guest_execution",
+                CompatibilityStatus.UNSUPPORTED,
+                detail
+            )
+            addDiagnosticLog(
+                deviceId = profile.id,
+                category = "Samsung Camera",
+                title = "Routed to native Camera2 Bridge",
+                detail = detail,
+                status = CompatibilityStatus.PARTIALLY_WORKING
+            )
+        } else {
+            addDiagnosticLog(
+                deviceId = profile.id,
+                category = "Runtime",
+                title = "Launched ${app.appName} in :sandbox",
+                detail = "Profile=${profile.manufacturer} ${profile.model} (Target API ${profile.apiLevel}, Launcher=${app.launchActivity})",
+                status = CompatibilityStatus.WORKING
+            )
+        }
     }
 
     fun launchBuiltInProbe(profile: VirtualDeviceProfile) {

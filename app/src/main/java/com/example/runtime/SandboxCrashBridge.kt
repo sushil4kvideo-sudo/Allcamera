@@ -184,8 +184,8 @@ object SandboxCrashBridge {
             VirtualRuntimeRegistry.recordVerification(
                 caller.applicationContext,
                 "guest_ui_rendering",
-                CompatibilityStatus.WORKING,
-                "Camera2 Bridge viewfinder active in :sandbox for $resolvedName."
+                CompatibilityStatus.PARTIALLY_WORKING,
+                "Camera2 Bridge Activity opened for $resolvedName; live viewfinder is pending camera permission and successful Camera2 preview startup."
             )
             val bridgeIntent = Intent(caller, SandboxCameraBridgeActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)

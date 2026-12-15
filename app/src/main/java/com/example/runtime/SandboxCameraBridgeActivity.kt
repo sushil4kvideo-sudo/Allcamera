@@ -175,10 +175,28 @@ private fun SandboxCameraBridgeContent(
                         CompatibilityStatus.WORKING,
                         "Sandbox Camera2 preview active on lens #$camId."
                     )
+                    VirtualRuntimeRegistry.recordVerification(
+                        context.applicationContext,
+                        "guest_ui_rendering",
+                        CompatibilityStatus.WORKING,
+                        "Native Camera2 Bridge viewfinder is rendering live preview on lens #$camId."
+                    )
                 },
                 onError = { err ->
                     isPreviewRunning = false
                     statusText = err
+                    VirtualRuntimeRegistry.recordVerification(
+                        context.applicationContext,
+                        "camera_preview",
+                        CompatibilityStatus.UNSUPPORTED,
+                        "Camera2 preview failed on lens #$camId: $err"
+                    )
+                    VirtualRuntimeRegistry.recordVerification(
+                        context.applicationContext,
+                        "guest_ui_rendering",
+                        CompatibilityStatus.PARTIALLY_WORKING,
+                        "Camera2 Bridge screen is available, but live preview failed: $err"
+                    )
                 }
             )
         }
