@@ -1136,7 +1136,7 @@ class DroidSpaceCoreTest {
     }
 
     class TestGuestAppComponentFactory : AppComponentFactory() {
-        override fun instantiateActivity(cl: ClassLoader, className: String, intent: Intent): Activity {
+        override fun instantiateActivity(cl: ClassLoader, className: String, intent: Intent?): Activity {
             activityInstantiations++
             return super.instantiateActivity(cl, className, intent)
         }
