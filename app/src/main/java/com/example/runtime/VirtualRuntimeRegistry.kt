@@ -32,6 +32,7 @@ data class LoadedGuestRuntime(
     val guestApplication: Application?,
     val dataDir: File,
     val cacheDir: File,
+    val hostPackageName: String,
     val guestComponentFactory: AppComponentFactory? = null,
     var instrumentationActive: Boolean = false,
     var executionMode: String = "PENDING"
@@ -378,6 +379,7 @@ object VirtualRuntimeRegistry {
             guestApplication = guestApplication,
             dataDir = dataDir,
             cacheDir = cacheDir,
+            hostPackageName = hostContext.applicationContext.packageName,
             guestComponentFactory = guestComponentFactory
         )
         activeRuntime = runtime
@@ -422,7 +424,7 @@ object VirtualRuntimeRegistry {
             else -> nextStubClass()
         }
         return Intent(rawIntent).apply {
-            component = ComponentName(caller.applicationContext.packageName, stubClass.name)
+            component = ComponentName(runtime.hostPackageName, stubClass.name)
             putExtra(EXTRA_TARGET_ACTIVITY, targetClass)
         }
     }
