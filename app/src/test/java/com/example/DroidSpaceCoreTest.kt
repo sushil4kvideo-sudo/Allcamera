@@ -2,6 +2,8 @@ package com.example
 
 import android.Manifest
 import android.app.Application
+import android.app.AppComponentFactory
+import android.app.Activity
 import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.ContentProvider
@@ -33,6 +35,8 @@ import com.example.runtime.SamsungCameraStartupRecovery
 import com.example.runtime.VirtualBroadcastRouter
 import com.example.runtime.VirtualContentProviderHost
 import com.example.runtime.VirtualContextWrapper
+import com.example.runtime.GuestActivityIntentMapper
+import com.example.runtime.GuestAppComponentFactory
 import com.example.runtime.VirtualRuntimeRegistry
 import com.example.runtime.VirtualServiceManager
 import com.example.runtime.VirtualSharedPreferences
@@ -928,6 +932,70 @@ class DroidSpaceCoreTest {
         assertTrue(controller.get().isFinishing)
     }
 
+    @Test
+    fun `guest launcher intent is restored instead of leaking the Droid Space stub intent`() {
+        val guestPackage = "com.example.deviceinfo"
+        val guestActivity = "$guestPackage.MainActivity"
+        val originalLaunch = Intent(Intent.ACTION_MAIN)
+            .addCategory(Intent.CATEGORY_LAUNCHER)
+            .setClassName(guestPackage, guestActivity)
+            .putExtra("launch_source", "launcher")
+
+        val stubLaunch = Intent().apply {
+            component = android.content.ComponentName(
+                "com.droidspace.platform",
+                "com.example.runtime.StubActivityP0"
+            )
+            putExtra(VirtualRuntimeRegistry.EXTRA_TARGET_ACTIVITY, guestActivity)
+            putExtra(VirtualRuntimeRegistry.EXTRA_GUEST_LAUNCH_INTENT, originalLaunch)
+        }
+
+        val mapped = GuestActivityIntentMapper.toGuestIntent(stubLaunch, guestPackage, guestActivity)
+        assertEquals(guestPackage, mapped.component?.packageName)
+        assertEquals(guestActivity, mapped.component?.className)
+        assertEquals(Intent.ACTION_MAIN, mapped.action)
+        assertTrue(mapped.hasCategory(Intent.CATEGORY_LAUNCHER))
+        assertEquals("launcher", mapped.getStringExtra("launch_source"))
+        assertFalse(mapped.hasExtra(VirtualRuntimeRegistry.EXTRA_TARGET_ACTIVITY))
+        assertFalse(mapped.hasExtra(VirtualRuntimeRegistry.EXTRA_GUEST_LAUNCH_INTENT))
+
+        val internal = Intent("com.example.deviceinfo.OPEN_DETAILS")
+            .setData(Uri.parse("deviceinfo://details/cpu"))
+            .putExtra("tab", "cpu")
+            .putExtra(VirtualRuntimeRegistry.EXTRA_TARGET_ACTIVITY, "$guestPackage.DetailsActivity")
+            .setClassName("com.droidspace.platform", "com.example.runtime.StubActivityP1")
+        val mappedInternal = GuestActivityIntentMapper.toGuestIntent(
+            internal,
+            guestPackage,
+            "$guestPackage.DetailsActivity"
+        )
+        assertEquals("com.example.deviceinfo.OPEN_DETAILS", mappedInternal.action)
+        assertEquals("deviceinfo://details/cpu", mappedInternal.dataString)
+        assertEquals("cpu", mappedInternal.getStringExtra("tab"))
+        assertEquals("$guestPackage.DetailsActivity", mappedInternal.component?.className)
+        assertFalse(mappedInternal.hasExtra(VirtualRuntimeRegistry.EXTRA_TARGET_ACTIVITY))
+    }
+
+    @Test
+    fun `guest app component factory is loaded and used to instantiate guest activities`() {
+        TestGuestAppComponentFactory.activityInstantiations = 0
+        val appInfo = android.content.pm.ApplicationInfo().apply {
+            packageName = "com.example.factoryguest"
+            appComponentFactory = TestGuestAppComponentFactory::class.java.name
+        }
+        val factory = GuestAppComponentFactory.load(javaClass.classLoader!!, appInfo)
+        assertNotNull(factory)
+
+        val created = GuestAppComponentFactory.instantiateActivity(
+            factory = factory,
+            classLoader = javaClass.classLoader!!,
+            className = TestGuestActivity::class.java.name,
+            intent = Intent(Intent.ACTION_MAIN)
+        )
+        assertTrue(created is TestGuestActivity)
+        assertEquals(1, TestGuestAppComponentFactory.activityInstantiations)
+    }
+
     private sealed interface SyntheticTag {
         data class Start(val name: String, val attrs: List<Triple<Int, Int, Int>>) : SyntheticTag
         data class End(val name: String) : SyntheticTag
@@ -1065,6 +1133,14 @@ class DroidSpaceCoreTest {
             guestResources = base.resources,
             guestAssets = base.assets
         )
+    }
+
+    class TestGuestAppComponentFactory : AppComponentFactory() {
+        override fun instantiateActivity(cl: ClassLoader, className: String, intent: Intent): Activity {
+            activityInstantiations++
+            return super.instantiateActivity(cl, className, intent)
+        }
+        companion object { var activityInstantiations = 0 }
     }
 
     class TestGuestActivity : android.app.Activity()
