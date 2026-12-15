@@ -10,11 +10,18 @@ import android.graphics.drawable.ColorDrawable
 import android.os.Bundle
 import android.os.IBinder
 import android.os.PersistableBundle
+import android.os.Handler
+import android.os.Looper
 import android.view.ContextThemeWrapper
+import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import com.example.core.model.CompatibilityStatus
 import com.example.core.model.CrashDiagnosisFormatter
 import com.example.core.model.CrashDiagnosisReport
 import java.lang.reflect.Method
+import java.util.Collections
+import java.util.WeakHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Hooks ActivityThread.mInstrumentation in `:sandbox` to intercept StubActivity launches,
@@ -25,6 +32,8 @@ class VirtualInstrumentation(
     private val base: Instrumentation,
     private val appContext: Context
 ) : Instrumentation() {
+
+    private val firstDrawMonitors = Collections.newSetFromMap(WeakHashMap<Activity, Boolean>())
 
     private enum class LifecyclePhase {
         CREATE, START, RESUME, POST_CREATE, POST_RESUME, PAUSE, STOP, DESTROY, RESTART, NEW_INTENT, SAVE_STATE, RESTORE_STATE
@@ -37,8 +46,17 @@ class VirtualInstrumentation(
                 ?: runtime.appInfo.launchActivity
             if (!targetClass.isNullOrBlank()) {
                 return try {
-                    val guestClazz = runtime.dexClassLoader.loadClass(targetClass)
-                    val activity = guestClazz.getDeclaredConstructor().newInstance() as Activity
+                    val guestIntent = GuestActivityIntentMapper.toGuestIntent(
+                        sourceIntent = intent,
+                        guestPackageName = runtime.appInfo.packageName,
+                        targetActivity = targetClass
+                    )
+                    val activity = GuestAppComponentFactory.instantiateActivity(
+                        factory = runtime.guestComponentFactory,
+                        classLoader = runtime.dexClassLoader,
+                        className = targetClass,
+                        intent = guestIntent
+                    )
                     runtime.instrumentationActive = true
                     runtime.executionMode = "INSTRUMENTATION_NATIVE_WINDOW"
                     activity
@@ -58,14 +76,14 @@ class VirtualInstrumentation(
         val runtime = VirtualRuntimeRegistry.activeRuntime
         if (VirtualRuntimeRegistry.belongsToGuestRuntime(activity, runtime) && activity != null && runtime != null) {
             SandboxCrashBridge.registerActivity(activity)
-            patchGuestActivityContext(activity, runtime)
-            VirtualRuntimeRegistry.recordVerification(
-                appContext,
-                "guest_activity_execution",
-                CompatibilityStatus.WORKING,
-                "Launched ${activity.javaClass.name} via VirtualInstrumentation native Activity Window."
-            )
             try {
+                patchGuestActivityContext(activity, runtime)
+                VirtualRuntimeRegistry.recordVerification(
+                    appContext,
+                    "guest_activity_execution",
+                    CompatibilityStatus.WORKING,
+                    "Attached guest Activity " + activity.javaClass.name + " to its virtual Context and Window."
+                )
                 base.callActivityOnCreate(activity, icicle)
             } catch (t: Throwable) {
                 handleGuestLifecycleCrash(activity, runtime, t, LifecyclePhase.CREATE)
@@ -83,8 +101,14 @@ class VirtualInstrumentation(
         val runtime = VirtualRuntimeRegistry.activeRuntime
         if (VirtualRuntimeRegistry.belongsToGuestRuntime(activity, runtime) && activity != null && runtime != null) {
             SandboxCrashBridge.registerActivity(activity)
-            patchGuestActivityContext(activity, runtime)
             try {
+                patchGuestActivityContext(activity, runtime)
+                VirtualRuntimeRegistry.recordVerification(
+                    appContext,
+                    "guest_activity_execution",
+                    CompatibilityStatus.WORKING,
+                    "Attached guest Activity " + activity.javaClass.name + " to its virtual Context and Window."
+                )
                 base.callActivityOnCreate(activity, icicle, persistentState)
             } catch (t: Throwable) {
                 handleGuestLifecycleCrash(activity, runtime, t, LifecyclePhase.CREATE)
@@ -120,12 +144,7 @@ class VirtualInstrumentation(
             }
             try {
                 base.callActivityOnResume(activity)
-                VirtualRuntimeRegistry.recordVerification(
-                    appContext,
-                    "guest_ui_rendering",
-                    CompatibilityStatus.WORKING,
-                    "Guest UI active & resumed for ${activity.javaClass.simpleName} (${runtime.profile.name})."
-                )
+                monitorGuestFirstDraw(activity, runtime)
             } catch (t: Throwable) {
                 handleGuestLifecycleCrash(activity, runtime, t, LifecyclePhase.RESUME)
             }
@@ -201,7 +220,10 @@ class VirtualInstrumentation(
     }
 
     override fun callActivityOnDestroy(activity: Activity?) {
-        if (activity != null) SandboxCrashBridge.unregisterActivity(activity)
+        if (activity != null) {
+            SandboxCrashBridge.unregisterActivity(activity)
+            synchronized(firstDrawMonitors) { firstDrawMonitors.remove(activity) }
+        }
         val runtime = VirtualRuntimeRegistry.activeRuntime
         if (VirtualRuntimeRegistry.belongsToGuestRuntime(activity, runtime) && activity != null && runtime != null) {
             if (VirtualRuntimeRegistry.isActivityCrashed(activity)) {
@@ -447,6 +469,77 @@ class VirtualInstrumentation(
     }
 
     /**
+     * Resume is not proof of a visible UI. Only record guest_ui_rendering as WORKING after the
+     * framework reports a real decor draw containing guest content.
+     */
+    private fun monitorGuestFirstDraw(activity: Activity, runtime: LoadedGuestRuntime) {
+        val decor = activity.window?.decorView
+        if (decor == null) {
+            VirtualRuntimeRegistry.recordVerification(
+                appContext,
+                "guest_ui_rendering",
+                CompatibilityStatus.PARTIALLY_WORKING,
+                "Guest Activity resumed, but its Window/DecorView is unavailable."
+            )
+            return
+        }
+        synchronized(firstDrawMonitors) {
+            if (!firstDrawMonitors.add(activity)) return
+        }
+
+        val completed = AtomicBoolean(false)
+        lateinit var listener: ViewTreeObserver.OnDrawListener
+        fun removeListener() {
+            runCatching {
+                if (decor.viewTreeObserver.isAlive) decor.viewTreeObserver.removeOnDrawListener(listener)
+            }
+        }
+        listener = ViewTreeObserver.OnDrawListener {
+            val content = decor.findViewById<ViewGroup>(android.R.id.content)
+            val hasContent = content != null && content.childCount > 0
+            if (decor.width > 0 && decor.height > 0 && hasContent && completed.compareAndSet(false, true)) {
+                decor.post {
+                    removeListener()
+                    VirtualRuntimeRegistry.recordVerification(
+                        appContext,
+                        "guest_ui_rendering",
+                        CompatibilityStatus.WORKING,
+                        "First guest window draw completed for " + activity.javaClass.name +
+                            "; content views=" + (content?.childCount ?: 0) + "."
+                    )
+                }
+            }
+        }
+        runCatching { decor.viewTreeObserver.addOnDrawListener(listener) }.onFailure {
+            VirtualRuntimeRegistry.recordVerification(
+                appContext,
+                "guest_ui_rendering",
+                CompatibilityStatus.PARTIALLY_WORKING,
+                "Could not attach first-draw listener: " + it.javaClass.simpleName + ": " + it.message
+            )
+            return
+        }
+
+        Handler(Looper.getMainLooper()).postDelayed({
+            if (completed.compareAndSet(false, true)) {
+                removeListener()
+                val contentCount = runCatching {
+                    decor.findViewById<ViewGroup>(android.R.id.content)?.childCount ?: 0
+                }.getOrDefault(-1)
+                VirtualRuntimeRegistry.recordVerification(
+                    appContext,
+                    "guest_ui_rendering",
+                    CompatibilityStatus.PARTIALLY_WORKING,
+                    "Guest Activity resumed but no content window draw was observed within 6 seconds. " +
+                        "decor=" + decor.width + "x" + decor.height +
+                        ", contentChildren=" + contentCount +
+                        ". Check guest Activity attachment, theme/resources, permissions and rendering dependencies."
+                )
+            }
+        }, 6_000L)
+    }
+
+    /**
      * Paints a Cream/Brown fallback directly into Window/DecorView without touching AppCompatDelegate
      * (which may be the broken component), guaranteeing zero blank white frames before transition.
      */
@@ -538,96 +631,145 @@ class VirtualInstrumentation(
 
     private fun patchGuestActivityContext(activity: Activity, runtime: LoadedGuestRuntime) {
         val rawBase = activity.baseContext
-        if (rawBase is VirtualContextWrapper) return
-        val vCtx = VirtualRuntimeRegistry.createActivityVirtualContext(rawBase, runtime)
+        val vCtx = rawBase as? VirtualContextWrapper
+            ?: VirtualRuntimeRegistry.createActivityVirtualContext(rawBase, runtime)
+        val requiredFailures = mutableListOf<String>()
 
-        // Ensure window never starts blank stark white
-        runCatching {
-            activity.window?.setBackgroundDrawable(ColorDrawable(0xFFFAF6F0.toInt()))
+        fun assignField(owner: Class<*>, fieldName: String, value: Any?, required: Boolean) {
+            try {
+                val field = owner.getDeclaredField(fieldName)
+                field.isAccessible = true
+                field.set(activity, value)
+            } catch (failure: Throwable) {
+                if (required) {
+                    requiredFailures += owner.name + "." + fieldName + ": " +
+                        failure.javaClass.simpleName + ": " + failure.message
+                }
+            }
         }
 
-        // 1. Patch ContextWrapper.mBase -> VirtualContextWrapper
+        // This is the central guest/host boundary. Continuing after this fails produces a guest
+        // Activity whose package, resources, files and PackageManager still point at Droid Space.
+        assignField(ContextWrapper::class.java, "mBase", vCtx, required = true)
+
         runCatching {
-            val mBaseField = ContextWrapper::class.java.getDeclaredField("mBase")
-            mBaseField.isAccessible = true
-            mBaseField.set(activity, vCtx)
+            val inflaterField = ContextThemeWrapper::class.java.getDeclaredField("mInflater")
+            inflaterField.isAccessible = true
+            inflaterField.set(activity, null)
         }
 
-        // 2. Reset ContextThemeWrapper.mInflater so LayoutInflater is never bound to stale host ContextImpl
-        runCatching {
-            val mInflaterField = ContextThemeWrapper::class.java.getDeclaredField("mInflater")
-            mInflaterField.isAccessible = true
-            mInflaterField.set(activity, null)
-        }
-
-        // 3. Patch ContextThemeWrapper.mResources, mTheme, mThemeResource independently
         if (runtime.guestResources != null) {
-            runCatching {
-                val mResField = ContextThemeWrapper::class.java.getDeclaredField("mResources")
-                mResField.isAccessible = true
-                mResField.set(activity, runtime.guestResources)
-            }
-            runCatching {
-                val mThemeField = ContextThemeWrapper::class.java.getDeclaredField("mTheme")
-                mThemeField.isAccessible = true
-                mThemeField.set(activity, null)
-            }
-            runCatching {
-                val mThemeResField = ContextThemeWrapper::class.java.getDeclaredField("mThemeResource")
-                mThemeResField.isAccessible = true
-                mThemeResField.setInt(activity, 0)
-            }
+            assignField(ContextThemeWrapper::class.java, "mResources", runtime.guestResources, required = true)
+        }
+        runCatching {
+            val themeField = ContextThemeWrapper::class.java.getDeclaredField("mTheme")
+            themeField.isAccessible = true
+            themeField.set(activity, null)
+        }
+        runCatching {
+            val themeResField = ContextThemeWrapper::class.java.getDeclaredField("mThemeResource")
+            themeResField.isAccessible = true
+            themeResField.setInt(activity, 0)
         }
 
-        val guestThemeRes = runtime.resolveActivityTheme(activity.javaClass.name)
-        runCatching {
-            activity.setTheme(guestThemeRes)
-        }.onFailure {
+        val guestTheme = runtime.resolveActivityTheme(activity.javaClass.name)
+        runCatching { activity.setTheme(guestTheme) }.onFailure {
             runCatching { activity.setTheme(android.R.style.Theme_DeviceDefault_Light_NoActionBar) }
+                .onFailure { fallback ->
+                    requiredFailures += "Activity theme: " + fallback.javaClass.simpleName + ": " + fallback.message
+                }
         }
 
-        // 4. Refresh PhoneWindow's cached LayoutInflater & mWindowStyle
-        runCatching {
-            val window = activity.window
-            if (window != null) {
-                runCatching {
-                    val mInflaterField = window.javaClass.getDeclaredField("mLayoutInflater")
-                    mInflaterField.isAccessible = true
-                    mInflaterField.set(window, android.view.LayoutInflater.from(vCtx).cloneInContext(activity))
-                }
-                runCatching {
-                    val mStyleField = android.view.Window::class.java.getDeclaredField("mWindowStyle")
-                    mStyleField.isAccessible = true
-                    mStyleField.set(window, null)
-                }
+        val window = activity.window
+        if (window == null) {
+            requiredFailures += "Activity Window is null after framework attach."
+        } else {
+            runCatching { window.setBackgroundDrawable(ColorDrawable(0xFFFAF6F0.toInt())) }
+            // PhoneWindow caches its inflater before we replace the stub Activity base context.
+            try {
+                val inflaterField = window.javaClass.getDeclaredField("mLayoutInflater")
+                inflaterField.isAccessible = true
+                inflaterField.set(window, android.view.LayoutInflater.from(vCtx).cloneInContext(activity))
+            } catch (failure: Throwable) {
+                requiredFailures += "Window.mLayoutInflater: " +
+                    failure.javaClass.simpleName + ": " + failure.message
+            }
+            // Make DecorView/window-owned views use the guest Activity context too.
+            runCatching {
+                val contextField = android.view.Window::class.java.getDeclaredField("mContext")
+                contextField.isAccessible = true
+                contextField.set(window, activity)
+            }
+            runCatching {
+                val styleField = android.view.Window::class.java.getDeclaredField("mWindowStyle")
+                styleField.isAccessible = true
+                styleField.set(window, null)
             }
         }
 
-        // 5. Patch Activity.mComponent & Activity.mActivityInfo to guest component metadata
+        assignField(
+            Activity::class.java,
+            "mComponent",
+            android.content.ComponentName(runtime.appInfo.packageName, activity.javaClass.name),
+            required = true
+        )
+
+        runtime.resolveActivityInfo(activity.javaClass.name)?.let { guestActivityInfo ->
+            guestActivityInfo.applicationInfo = runtime.guestApplicationInfo
+            guestActivityInfo.packageName = runtime.appInfo.packageName
+            assignField(Activity::class.java, "mActivityInfo", guestActivityInfo, required = true)
+        }
+
+        runtime.guestApplication?.let { guestApplication ->
+            assignField(Activity::class.java, "mApplication", guestApplication, required = true)
+        } ?: run {
+            requiredFailures += "Guest Application instance was not created."
+        }
+
+        // Do not leak Intent(this, StubActivityPx) into Activity.getIntent().
+        val guestIntent = GuestActivityIntentMapper.toGuestIntent(
+            sourceIntent = activity.intent,
+            guestPackageName = runtime.appInfo.packageName,
+            targetActivity = activity.javaClass.name
+        )
+        assignField(Activity::class.java, "mIntent", guestIntent, required = true)
+
+        // Preserve internal startActivity() routing through the sandbox Instrumentation hook.
         runCatching {
-            val mComponentField = Activity::class.java.getDeclaredField("mComponent")
-            mComponentField.isAccessible = true
-            mComponentField.set(
-                activity,
-                android.content.ComponentName(runtime.appInfo.packageName, activity.javaClass.name)
+            val field = Activity::class.java.getDeclaredField("mInstrumentation")
+            field.isAccessible = true
+            val current = field.get(activity) as? android.app.Instrumentation
+            if (current != null && current !is VirtualInstrumentation) {
+                field.set(activity, VirtualInstrumentation(current, appContext))
+            }
+        }
+
+        if (requiredFailures.isNotEmpty()) {
+            val detail = buildString {
+                appendLine("Guest Activity attachment incomplete for " +
+                    runtime.appInfo.packageName + "/" + activity.javaClass.name)
+                appendLine("Required attachment failures:")
+                requiredFailures.forEach { appendLine(" - " + it) }
+                appendLine("API level: " + android.os.Build.VERSION.SDK_INT)
+                appendLine("Guest resources available: " + (runtime.guestResources != null))
+                appendLine("Guest Application available: " + (runtime.guestApplication != null))
+            }
+            runCatching { java.io.File(runtime.dataDir, "guest_attach_errors.txt").writeText(detail) }
+            VirtualRuntimeRegistry.recordVerification(
+                appContext,
+                "guest_activity_attachment",
+                CompatibilityStatus.UNSUPPORTED,
+                detail
             )
-        }
-        runtime.resolveActivityInfo(activity.javaClass.name)?.let { guestActInfo ->
-            runCatching {
-                val mActInfoField = Activity::class.java.getDeclaredField("mActivityInfo")
-                mActInfoField.isAccessible = true
-                mActInfoField.set(activity, guestActInfo)
-            }
+            throw IllegalStateException(detail)
         }
 
-        // 6. Attach instantiated guest Application
-        if (runtime.guestApplication != null) {
-            runCatching {
-                val mAppField = Activity::class.java.getDeclaredField("mApplication")
-                mAppField.isAccessible = true
-                mAppField.set(activity, runtime.guestApplication)
-            }
-        }
+        VirtualRuntimeRegistry.recordVerification(
+            appContext,
+            "guest_activity_attachment",
+            CompatibilityStatus.WORKING,
+            "Guest Context, Window inflater, resources, Application, component metadata and launch Intent attached."
+        )
     }
 
     companion object {
