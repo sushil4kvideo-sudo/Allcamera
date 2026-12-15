@@ -37,6 +37,7 @@ import com.example.runtime.VirtualContentProviderHost
 import com.example.runtime.VirtualContextWrapper
 import com.example.runtime.GuestActivityIntentMapper
 import com.example.runtime.GuestAppComponentFactory
+import com.example.runtime.GuestActivityResolver
 import com.example.runtime.VirtualRuntimeRegistry
 import com.example.runtime.VirtualServiceManager
 import com.example.runtime.VirtualSharedPreferences
@@ -994,6 +995,82 @@ class DroidSpaceCoreTest {
         )
         assertTrue(created is TestGuestActivity)
         assertEquals(1, TestGuestAppComponentFactory.activityInstantiations)
+    }
+
+    @Test
+    fun `host Droid Space Activity is rejected as guest launch target and valid guest launcher is restored`() {
+        val guestPackage = "ru.andr7e.deviceinfohw"
+        val guestLauncher = "$guestPackage.MainActivity"
+        val guestSettings = "$guestPackage.SettingsActivity"
+        val hostContainer = "com.example.runtime.VirtualContainerActivity"
+        val packageActivities = arrayOf(
+            android.content.pm.ActivityInfo().apply {
+                packageName = guestPackage
+                name = guestLauncher
+            },
+            android.content.pm.ActivityInfo().apply {
+                packageName = guestPackage
+                name = guestSettings
+            }
+        )
+        val declared = listOf(guestLauncher, guestSettings)
+
+        assertEquals(
+            null,
+            GuestActivityResolver.resolveRequestedActivity(
+                guestPackage,
+                hostContainer,
+                declared,
+                packageActivities
+            )
+        )
+        assertEquals(
+            guestLauncher,
+            GuestActivityResolver.resolveLaunchActivity(
+                guestPackage,
+                hostContainer,
+                declared,
+                packageActivities
+            )
+        )
+        assertEquals(
+            guestSettings,
+            GuestActivityResolver.resolveRequestedActivity(
+                guestPackage,
+                guestSettings,
+                declared,
+                packageActivities
+            )
+        )
+    }
+
+    @Test
+    fun `guest activity resolver normalizes relative names but rejects other package classes`() {
+        val guestPackage = "ru.andr7e.deviceinfohw"
+        val packageActivities = arrayOf(
+            android.content.pm.ActivityInfo().apply {
+                name = ".MainActivity"
+                packageName = guestPackage
+            }
+        )
+        assertEquals(
+            "$guestPackage.MainActivity",
+            GuestActivityResolver.resolveLaunchActivity(
+                guestPackage,
+                ".MainActivity",
+                listOf(".MainActivity"),
+                packageActivities
+            )
+        )
+        assertEquals(
+            null,
+            GuestActivityResolver.resolveRequestedActivity(
+                guestPackage,
+                "com.other.app.MainActivity",
+                listOf(".MainActivity"),
+                packageActivities
+            )
+        )
     }
 
     private sealed interface SyntheticTag {
