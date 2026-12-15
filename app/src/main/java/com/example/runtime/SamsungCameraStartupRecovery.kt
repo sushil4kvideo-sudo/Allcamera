@@ -1,34 +1,83 @@
 package com.example.runtime
 
+import android.os.Build
+import java.io.File
+
 /**
- * Allows one narrowly identified Samsung Camera bootstrap failure to fall through to its
- * launcher Activity. This does not emulate Samsung framework APIs; it only prevents the
- * known feature-file parser failure from aborting the entire guest container startup.
+ * Decides whether Samsung Camera can be loaded by the current physical host.
+ *
+ * A virtual Samsung device profile does not provide Samsung's proprietary framework, One UI
+ * resources, vendor services, or feature configuration. This preflight runs before guest code.
  */
 object SamsungCameraStartupRecovery {
     const val SAMSUNG_CAMERA_PACKAGE = "com.sec.android.app.camera"
-    private const val INVALID_FEATURE_FILE_MESSAGE = "feature file is not valid"
 
-    fun shouldContinueWithoutApplicationOnCreate(
+    data class PreflightResult(
+        val requiresCamera2Bridge: Boolean,
+        val diagnostic: String
+    )
+
+    fun preflight(
         packageName: String,
-        failure: Throwable
-    ): Boolean {
-        if (packageName != SAMSUNG_CAMERA_PACKAGE) return false
-
-        val visited = HashSet<Throwable>()
-        var current: Throwable? = failure
-        while (current != null && visited.add(current)) {
-            if (current.message
-                    ?.contains(INVALID_FEATURE_FILE_MESSAGE, ignoreCase = true) == true
-            ) {
-                return true
-            }
-            current = current.cause
+        hostManufacturer: String = Build.MANUFACTURER,
+        hostBrand: String = Build.BRAND,
+        samsungFrameworkPresent: Boolean = hasSamsungCameraFramework()
+    ): PreflightResult {
+        if (packageName != SAMSUNG_CAMERA_PACKAGE) {
+            return PreflightResult(false, "Samsung Camera preflight not applicable to $packageName.")
         }
-        return false
+
+        val samsungHost = hostManufacturer.equals("samsung", ignoreCase = true) ||
+            hostBrand.equals("samsung", ignoreCase = true)
+        if (samsungHost && samsungFrameworkPresent) {
+            return PreflightResult(
+                requiresCamera2Bridge = false,
+                diagnostic = "Samsung host identity and camera framework presence checks passed."
+            )
+        }
+
+        val reason = when {
+            !samsungHost -> "Physical host is $hostManufacturer/$hostBrand, not Samsung."
+            else -> "Samsung host identity was reported, but the required Samsung camera framework is absent."
+        }
+        return PreflightResult(
+            requiresCamera2Bridge = true,
+            diagnostic = "$reason The original Samsung Camera APK requires proprietary Samsung " +
+                "camera framework APIs, One UI resources, vendor services and device feature " +
+                "configuration that are not supplied by this host. The selected virtual device " +
+                "profile is retained; routing to the native host Camera2 bridge instead."
+        )
+    }
+
+    /** Pure decision helper used by regression tests; arguments are physical host values. */
+    fun requiresCamera2Fallback(
+        packageName: String,
+        hostManufacturer: String,
+        hostBrand: String,
+        samsungFrameworkPresent: Boolean
+    ): Boolean = preflight(
+        packageName = packageName,
+        hostManufacturer = hostManufacturer,
+        hostBrand = hostBrand,
+        samsungFrameworkPresent = samsungFrameworkPresent
+    ).requiresCamera2Bridge
+
+    private fun hasSamsungCameraFramework(): Boolean {
+        val frameworkJars = listOf(
+            "/system/framework/semcamera.jar",
+            "/system_ext/framework/semcamera.jar",
+            "/system/framework/semcamera-framework.jar",
+            "/system_ext/framework/semcamera-framework.jar"
+        )
+        if (frameworkJars.none { File(it).isFile }) return false
+
+        // Use the boot classloader only. Droid Space's own Samsung API shims must not count as OEM
+        // framework dependencies being present on the physical host.
+        return runCatching {
+            Class.forName("com.samsung.android.feature.SemFloatingFeature", false, null)
+        }.isSuccess
     }
 }
 
-
-/** Raised before any guest bytecode is initialized when Samsung Camera cannot run on this host. */
+/** Raised before guest bytecode is initialized when Samsung Camera cannot run on this host. */
 class SamsungCameraUnsupportedHostException(message: String) : IllegalStateException(message)

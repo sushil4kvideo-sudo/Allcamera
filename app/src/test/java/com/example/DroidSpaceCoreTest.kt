@@ -894,6 +894,36 @@ class DroidSpaceCoreTest {
             compatibilityNotes = "Shim + Bridge"
         )
 
+        // The runtime must reject this package before touching the (deliberately blank) APK path.
+        val preflightFailure = runCatching {
+            VirtualRuntimeRegistry.loadPackage(context, profile, camApp)
+        }.exceptionOrNull()
+        assertTrue(preflightFailure is com.example.runtime.SamsungCameraUnsupportedHostException)
+
+        // Exercise the actual recovery routing and ensure the selected profile reaches the bridge.
+        val bridgeHost = org.robolectric.Robolectric.buildActivity(android.app.Activity::class.java).setup().get()
+        val bridgeStarted = com.example.runtime.SandboxCrashBridge.launchRecoveryOrCameraBridge(
+            caller = bridgeHost,
+            appInfo = camApp,
+            profile = profile,
+            fallbackAppName = camApp.appName,
+            fallbackPackageName = camApp.packageName,
+            errorText = "Samsung Camera preflight: unsupported physical host."
+        )
+        assertTrue(bridgeStarted)
+        val bridgeIntent = shadowOf(bridgeHost).nextStartedActivity
+        assertEquals(
+            com.example.runtime.SandboxCameraBridgeActivity::class.java.name,
+            bridgeIntent?.component?.className
+        )
+        assertEquals(profile.name, bridgeIntent?.getStringExtra(
+            com.example.runtime.SandboxCameraBridgeActivity.EXTRA_DEVICE_NAME
+        ))
+        assertEquals(
+            "${profile.manufacturer} ${profile.model}",
+            bridgeIntent?.getStringExtra(com.example.runtime.SandboxCameraBridgeActivity.EXTRA_DEVICE_MODEL)
+        )
+
         assertTrue(com.example.runtime.SandboxCrashBridge.isCameraFallbackEligible(camApp, "NoClassDefFoundError: SemFloatingFeature"))
         com.example.runtime.SandboxCrashBridge.savePendingCrash(
             context = context,
