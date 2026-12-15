@@ -17,7 +17,8 @@ object GuestAppComponentFactory {
     fun load(classLoader: ClassLoader, appInfo: ApplicationInfo): AppComponentFactory? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
         val factoryName = appInfo.appComponentFactory?.takeIf { it.isNotBlank() }
-        if (factoryName == null) return AppComponentFactory()
+        // Use platform defaults when no custom factory is declared in the guest manifest.
+        if (factoryName == null) return null
         val instance = classLoader.loadClass(factoryName)
             .getDeclaredConstructor()
             .apply { isAccessible = true }
@@ -27,12 +28,15 @@ object GuestAppComponentFactory {
     }
 
     @SuppressLint("NewApi")
-    fun instantiateApplication(factory: AppComponentFactory?, classLoader: ClassLoader, className: String): Application =
+    fun instantiateApplication(factory: AppComponentFactory?, classLoader: ClassLoader, className: String): Application {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && factory != null) {
-            factory.instantiateApplication(classLoader, className)
-        } else {
-            classLoader.loadClass(className).getDeclaredConstructor().newInstance() as Application
+            return factory.instantiateApplication(classLoader, className)
         }
+        // The manifest default is a platform Application; create it directly rather than asking
+        // a guest DexClassLoader to resolve a framework class (important on Robolectric/ART).
+        if (className == Application::class.java.name) return Application()
+        return classLoader.loadClass(className).getDeclaredConstructor().newInstance() as Application
+    }
 
     @SuppressLint("NewApi")
     fun instantiateActivity(factory: AppComponentFactory?, classLoader: ClassLoader, className: String, intent: Intent): Activity =
