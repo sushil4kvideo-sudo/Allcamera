@@ -28,3 +28,7 @@ object SamsungCameraStartupRecovery {
         return false
     }
 }
+
+
+/** Raised before any guest bytecode is initialized when Samsung Camera cannot run on this host. */
+class SamsungCameraUnsupportedHostException(message: String) : IllegalStateException(message)

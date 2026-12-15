@@ -625,6 +625,132 @@ class DroidSpaceCoreTest {
     }
 
     @Test
+    fun `manifest provider initializes successfully and is idempotent for one guest ClassLoader`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val profile = DeviceProfilePresets.defaultSeedProfiles().first()
+        val guestContext = createTestVirtualContext(
+            context,
+            VirtualStorageManager(context),
+            profile,
+            "com.test.provider.success",
+            91
+        )
+        CountingGuestProvider.initializationCount = 0
+        VirtualContentProviderHost.clear()
+
+        val first = VirtualContentProviderHost.registerManifestProviders(
+            guestContext,
+            listOf("${CountingGuestProvider::class.java.name}|com.test.provider.success"),
+            CountingGuestProvider::class.java.classLoader!!
+        )
+        val second = VirtualContentProviderHost.registerManifestProviders(
+            guestContext,
+            listOf("${CountingGuestProvider::class.java.name}|com.test.provider.success"),
+            CountingGuestProvider::class.java.classLoader!!
+        )
+
+        assertTrue(first.allSucceeded)
+        assertTrue(second.allSucceeded)
+        assertEquals(1, CountingGuestProvider.initializationCount)
+        assertTrue("com.test.provider.success" in VirtualContentProviderHost.registeredAuthorities())
+    }
+
+    @Test
+    fun `provider attachInfo failure is reported and never retried with the same ClassLoader`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val profile = DeviceProfilePresets.defaultSeedProfiles().first()
+        val guestContext = createTestVirtualContext(
+            context,
+            VirtualStorageManager(context),
+            profile,
+            "com.test.provider.failure",
+            92
+        )
+        FailingGuestProvider.initializationCount = 0
+        VirtualContentProviderHost.clear()
+        val providerSpec = "${FailingGuestProvider::class.java.name}|com.test.provider.failure"
+        val loader = FailingGuestProvider::class.java.classLoader!!
+
+        val first = VirtualContentProviderHost.registerManifestProviders(
+            guestContext,
+            listOf(providerSpec),
+            loader
+        )
+        val second = VirtualContentProviderHost.registerManifestProviders(
+            guestContext,
+            listOf(providerSpec),
+            loader
+        )
+
+        assertFalse(first.allSucceeded)
+        assertTrue(first.successfulProviders.isEmpty())
+        assertEquals(1, first.failedProviders.size)
+        assertEquals(FailingGuestProvider::class.java.name, first.failedProviders.first().providerClassName)
+        assertEquals("com.test.provider.failure", first.failedProviders.first().authority)
+        assertTrue(first.failedProviders.first().stackTrace.contains("intentional attachInfo failure"))
+        assertFalse("com.test.provider.failure" in VirtualContentProviderHost.registeredAuthorities())
+        assertFalse(second.allSucceeded)
+        assertTrue(second.failedProviders.first().message.contains("Not retried"))
+        assertEquals(1, FailingGuestProvider.initializationCount)
+
+        val diagnostic = first.toDiagnosticString()
+        assertTrue(diagnostic.contains(FailingGuestProvider::class.java.name))
+        assertTrue(diagnostic.contains("com.test.provider.failure"))
+        assertTrue(diagnostic.contains("intentional attachInfo failure"))
+
+        val report = com.example.core.model.CrashDiagnosisReport(
+            id = "provider-failure",
+            appName = "Provider test",
+            packageName = "com.test.provider.failure",
+            deviceProfileName = profile.name,
+            virtualDeviceModel = profile.model,
+            errorHeadline = "ContentProvider initialization failed",
+            stackTrace = diagnostic
+        )
+        val aiDiagnosis = com.example.core.model.CrashDiagnosisFormatter.formatForAi(report)
+        assertTrue(aiDiagnosis.contains("com.test.provider.failure"))
+        assertTrue(aiDiagnosis.contains("intentional attachInfo failure"))
+    }
+
+    @Test
+    fun `Samsung Camera preflight uses physical host compatibility and preserves normal guests`() {
+        assertTrue(
+            SamsungCameraStartupRecovery.requiresCamera2Fallback(
+                SamsungCameraStartupRecovery.SAMSUNG_CAMERA_PACKAGE,
+                "motorola",
+                "motorola",
+                false
+            )
+        )
+        assertFalse(
+            SamsungCameraStartupRecovery.requiresCamera2Fallback(
+                SamsungCameraStartupRecovery.SAMSUNG_CAMERA_PACKAGE,
+                "samsung",
+                "samsung",
+                true
+            )
+        )
+        assertFalse(
+            SamsungCameraStartupRecovery.requiresCamera2Fallback(
+                "com.example.normalguest",
+                "motorola",
+                "motorola",
+                false
+            )
+        )
+
+        val preflight = SamsungCameraStartupRecovery.preflight(
+            SamsungCameraStartupRecovery.SAMSUNG_CAMERA_PACKAGE,
+            "motorola",
+            "motorola",
+            false
+        )
+        assertTrue(preflight.requiresCamera2Bridge)
+        assertTrue(preflight.diagnostic.contains("original Samsung Camera APK"))
+        assertTrue(preflight.diagnostic.contains("native host Camera2 bridge"))
+    }
+
+    @Test
     fun `loadPackage initializes fallback Application, resources, PackageManager, and activity routing`() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val repo = DroidSpaceRepository(context)
@@ -638,7 +764,7 @@ class DroidSpaceCoreTest {
         val runtime = VirtualRuntimeRegistry.loadPackage(
             context,
             profile,
-            installed.copy(applicationClassName = null)
+            installed.copy(applicationClassName = null, declaredProviders = emptyList())
         )
         assertNotNull(runtime.guestApplication)
         assertEquals(runtime.guestApplication, runtime.appVirtualContext.applicationContext)
@@ -956,6 +1082,40 @@ class DroidSpaceCoreTest {
 
         companion object {
             var receivedCount = 0
+        }
+    }
+
+    class CountingGuestProvider : ContentProvider() {
+        override fun onCreate(): Boolean {
+            initializationCount++
+            return true
+        }
+        override fun query(uri: Uri, projection: Array<out String>?, selection: String?, selectionArgs: Array<out String>?, sortOrder: String?): Cursor =
+            MatrixCursor(arrayOf("k"))
+        override fun getType(uri: Uri): String = "vnd.android.cursor.dir/counting"
+        override fun insert(uri: Uri, values: ContentValues?): Uri = uri
+        override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
+        override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = 0
+
+        companion object {
+            var initializationCount = 0
+        }
+    }
+
+    class FailingGuestProvider : ContentProvider() {
+        override fun onCreate(): Boolean {
+            initializationCount++
+            throw IllegalStateException("intentional attachInfo failure for regression test")
+        }
+        override fun query(uri: Uri, projection: Array<out String>?, selection: String?, selectionArgs: Array<out String>?, sortOrder: String?): Cursor =
+            MatrixCursor(arrayOf("k"))
+        override fun getType(uri: Uri): String = "vnd.android.cursor.dir/failing"
+        override fun insert(uri: Uri, values: ContentValues?): Uri = uri
+        override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
+        override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = 0
+
+        companion object {
+            var initializationCount = 0
         }
     }
 

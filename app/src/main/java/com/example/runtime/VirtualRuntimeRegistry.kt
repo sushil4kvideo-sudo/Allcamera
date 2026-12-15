@@ -127,6 +127,19 @@ object VirtualRuntimeRegistry {
         profile: VirtualDeviceProfile,
         appInfo: VirtualAppInfo
     ): LoadedGuestRuntime {
+        // Preflight against the physical host before creating a guest ClassLoader or executing any
+        // Samsung Application/provider/Activity bytecode. A virtual Samsung profile is not OEM support.
+        val samsungPreflight = SamsungCameraStartupRecovery.preflight(appInfo.packageName)
+        if (samsungPreflight.requiresCamera2Bridge) {
+            recordVerification(
+                hostContext,
+                "samsung_camera_preflight",
+                CompatibilityStatus.UNSUPPORTED,
+                samsungPreflight.diagnostic
+            )
+            throw SamsungCameraUnsupportedHostException(samsungPreflight.diagnostic)
+        }
+
         val current = activeRuntime
         if (current != null &&
             current.profile.id == profile.id &&
@@ -248,72 +261,57 @@ object VirtualRuntimeRegistry {
             guestPackageInfo = pkgInfo
         )
 
-        var guestApplication: Application? = null
-        var guestApplicationStartupDegraded = false
-        var providersRegistered = false
         val appClassName = appInfo.applicationClassName?.takeIf { it.isNotBlank() }
-        if (appClassName != null) {
-            try {
-                val appClazz = dexClassLoader.loadClass(appClassName)
-                val created = appClazz.getDeclaredConstructor().newInstance() as Application
-                appVirtualContext.guestApplication = created
-                val attachMethod = android.content.ContextWrapper::class.java
-                    .getDeclaredMethod("attachBaseContext", Context::class.java)
-                attachMethod.isAccessible = true
-                attachMethod.invoke(created, appVirtualContext)
-                // Match Android ActivityThread: ContentProviders initialize after attachBaseContext & before Application.onCreate
-                VirtualContentProviderHost.registerManifestProviders(
-                    guestContext = appVirtualContext,
-                    providerSpecs = appInfo.declaredProviders,
-                    classLoader = dexClassLoader,
-                    parsedProviders = pkgInfo?.providers
-                )
-                providersRegistered = true
-                created.onCreate()
-                guestApplication = created
-                recordVerification(
-                    hostContext,
-                    "guest_application_lifecycle",
-                    CompatibilityStatus.WORKING,
-                    "Executed $appClassName.attachBaseContext + onCreate() inside sandbox."
-                )
-            } catch (failure: Throwable) {
-                if (!SamsungCameraStartupRecovery.shouldContinueWithoutApplicationOnCreate(
-                        appInfo.packageName,
-                        failure
-                    )
-                ) {
-                    throw failure
-                }
-
-                // The Samsung Camera framework feature XML is not available on non-Samsung hosts.
-                // Skip only this known failing Application startup hook and still try the declared
-                // launcher Activity. The Activity may continue to report additional unsupported
-                // Samsung framework dependencies; this is a recovery attempt, not an emulation.
-                guestApplication = createDefaultGuestApplication(appVirtualContext)
-                guestApplicationStartupDegraded = true
-                val detail = "Skipped $appClassName.onCreate() after Samsung " +
-                    "Camera reported an invalid/missing framework feature file. Attempting launcher " +
-                    "Activity without guest Application initialization. Cause: ${failure.message}"
-                recordVerification(
-                    hostContext,
-                    "guest_application_lifecycle",
-                    CompatibilityStatus.PARTIALLY_WORKING,
-                    detail
-                )
-            }
+        val createdApplication = if (appClassName != null) {
+            dexClassLoader.loadClass(appClassName)
+                .getDeclaredConstructor()
+                .newInstance() as Application
         } else {
-            guestApplication = createDefaultGuestApplication(appVirtualContext)
+            Application()
         }
 
-        if (!providersRegistered) {
-            VirtualContentProviderHost.registerManifestProviders(
-                guestContext = appVirtualContext,
-                providerSpecs = appInfo.declaredProviders,
-                classLoader = dexClassLoader,
-                parsedProviders = pkgInfo?.providers
+        appVirtualContext.guestApplication = createdApplication
+        val attachMethod = android.content.ContextWrapper::class.java
+            .getDeclaredMethod("attachBaseContext", Context::class.java)
+        attachMethod.isAccessible = true
+        attachMethod.invoke(createdApplication, appVirtualContext)
+
+        // Android initializes manifest providers after Application.attachBaseContext and before onCreate.
+        // Do not set success state until every provider has completed attachInfo() successfully.
+        val providerResult = VirtualContentProviderHost.registerManifestProviders(
+            guestContext = appVirtualContext,
+            providerSpecs = appInfo.declaredProviders,
+            classLoader = dexClassLoader,
+            parsedProviders = pkgInfo?.providers
+        )
+        if (!providerResult.allSucceeded) {
+            val detail = providerResult.toDiagnosticString()
+            runCatching { File(dataDir, "provider_errors.txt").writeText(detail) }
+            recordVerification(
+                hostContext,
+                "guest_content_providers",
+                CompatibilityStatus.UNSUPPORTED,
+                detail
             )
+            throw ProviderInitializationException(providerResult)
         }
+
+        recordVerification(
+            hostContext,
+            "guest_content_providers",
+            CompatibilityStatus.WORKING,
+            "Initialized ${providerResult.successfulProviders.size} manifest ContentProvider(s)."
+        )
+
+        // Guest Application.onCreate must not run until all declared providers have attached.
+        createdApplication.onCreate()
+        val guestApplication: Application = createdApplication
+        recordVerification(
+            hostContext,
+            "guest_application_lifecycle",
+            CompatibilityStatus.WORKING,
+            "Executed ${appClassName ?: "default Application"}.attachBaseContext + onCreate() inside sandbox."
+        )
 
         val runtime = LoadedGuestRuntime(
             profile = profile,
@@ -325,28 +323,10 @@ object VirtualRuntimeRegistry {
             appVirtualContext = appVirtualContext,
             guestApplication = guestApplication,
             dataDir = dataDir,
-            cacheDir = cacheDir,
-            executionMode = if (guestApplicationStartupDegraded) {
-                "SAMSUNG_APPLICATION_STARTUP_DEGRADED"
-            } else {
-                "PENDING"
-            }
+            cacheDir = cacheDir
         )
         activeRuntime = runtime
         return runtime
-    }
-
-    private fun createDefaultGuestApplication(appVirtualContext: VirtualContextWrapper): Application {
-        val app = Application()
-        appVirtualContext.guestApplication = app
-        runCatching {
-            val attachMethod = android.content.ContextWrapper::class.java
-                .getDeclaredMethod("attachBaseContext", Context::class.java)
-            attachMethod.isAccessible = true
-            attachMethod.invoke(app, appVirtualContext)
-            app.onCreate()
-        }
-        return app
     }
 
     @Suppress("DEPRECATION")

@@ -15,6 +15,7 @@ import android.net.Uri
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
+import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -144,40 +145,218 @@ object VirtualBroadcastRouter {
 }
 
 /**
+ * One successfully attached guest provider. The provider instance itself remains private to the
+ * host so callers cannot accidentally bypass authority routing.
+ */
+data class ProviderRegistrationSuccess(
+    val providerClassName: String,
+    val authority: String
+)
+
+/**
+ * Failure details are stored as strings rather than Throwable references so the per-ClassLoader
+ * failure ledger does not keep a failed guest ClassLoader alive.
+ */
+data class ProviderRegistrationFailure(
+    val providerClassName: String,
+    val authority: String,
+    val exceptionType: String,
+    val message: String,
+    val causeChain: String,
+    val stackTrace: String
+) {
+    fun toDiagnosticString(): String = buildString {
+        appendLine("Provider class: $providerClassName")
+        appendLine("Authority: $authority")
+        appendLine("Failure: $exceptionType: $message")
+        appendLine("Cause chain: $causeChain")
+        appendLine("Complete stack trace:")
+        appendLine(stackTrace)
+    }
+
+    companion object {
+        fun fromThrowable(
+            providerClassName: String,
+            authority: String,
+            failure: Throwable
+        ): ProviderRegistrationFailure {
+            val visited = HashSet<Throwable>()
+            val causes = mutableListOf<String>()
+            var current: Throwable? = failure
+            while (current != null && visited.add(current)) {
+                causes += "${current::class.java.name}: ${current.message.orEmpty()}"
+                current = current.cause
+            }
+            return ProviderRegistrationFailure(
+                providerClassName = providerClassName,
+                authority = authority,
+                exceptionType = failure::class.java.name,
+                message = failure.message.orEmpty(),
+                causeChain = causes.joinToString(" -> "),
+                stackTrace = failure.stackTraceToString()
+            )
+        }
+
+        fun fromMessage(
+            providerClassName: String,
+            authority: String,
+            message: String
+        ): ProviderRegistrationFailure = ProviderRegistrationFailure(
+            providerClassName = providerClassName,
+            authority = authority,
+            exceptionType = IllegalStateException::class.java.name,
+            message = message,
+            causeChain = message,
+            stackTrace = message
+        )
+    }
+}
+
+/** Structured result: a provider is successful only after attachInfo() has returned. */
+data class ProviderRegistrationResult(
+    val successfulProviders: List<ProviderRegistrationSuccess>,
+    val failedProviders: List<ProviderRegistrationFailure>
+) {
+    val allSucceeded: Boolean
+        get() = failedProviders.isEmpty()
+
+    fun toDiagnosticString(): String = buildString {
+        appendLine("Guest ContentProvider registration")
+        appendLine("Successful providers: ${successfulProviders.size}")
+        successfulProviders.forEach {
+            appendLine("  OK ${it.providerClassName} [${it.authority}]")
+        }
+        appendLine("Failed providers: ${failedProviders.size}")
+        failedProviders.forEachIndexed { index, failure ->
+            appendLine("--- Provider failure ${index + 1} ---")
+            appendLine(failure.toDiagnosticString())
+        }
+    }.trim()
+}
+
+class ProviderInitializationException(
+    val registrationResult: ProviderRegistrationResult
+) : IllegalStateException(registrationResult.toDiagnosticString())
+
+/**
  * Instantiates and routes guest ContentProviders by authority inside the virtual sandbox.
+ *
+ * Attempts are recorded per guest ClassLoader before any guest code is loaded. A provider that
+ * failed during class initialization, construction, or attachInfo() is never invoked again with
+ * that same ClassLoader (a failed JVM class initializer cannot be safely retried).
  */
 object VirtualContentProviderHost {
 
+    private data class ProviderAttempt(
+        val failure: ProviderRegistrationFailure? = null,
+        val inProgress: Boolean = false
+    )
+
     private val providersByAuthority = ConcurrentHashMap<String, ContentProvider>()
 
+    // Weak keys avoid retaining old guest ClassLoaders; values contain diagnostics only.
+    private val attemptsByClassLoader =
+        WeakHashMap<ClassLoader, MutableMap<String, ProviderAttempt>>()
+
+    @Synchronized
     fun registerManifestProviders(
         guestContext: VirtualContextWrapper,
         providerSpecs: List<String>,
         classLoader: ClassLoader,
         parsedProviders: Array<ProviderInfo>? = null
-    ) {
-        providerSpecs.forEach { spec ->
-            val parts = spec.split("|")
-            val className = parts.firstOrNull().orEmpty()
-            val authority = parts.getOrNull(1).orEmpty()
-            if (className.isBlank() || authority.isBlank()) return@forEach
-            if (providersByAuthority.containsKey(authority)) return@forEach
+    ): ProviderRegistrationResult {
+        val successful = mutableListOf<ProviderRegistrationSuccess>()
+        val failed = mutableListOf<ProviderRegistrationFailure>()
+        val attempts = attemptsByClassLoader.getOrPut(classLoader) { mutableMapOf() }
 
-            runCatching {
-                val provider = classLoader.loadClass(className).getDeclaredConstructor().newInstance() as ContentProvider
-                val parsed = parsedProviders?.firstOrNull {
-                    it.name == className || it.authority == authority
+        providerSpecs.forEach { spec ->
+            val parts = spec.split("|", limit = 2)
+            val className = parts.firstOrNull().orEmpty().trim()
+            val authority = parts.getOrNull(1).orEmpty().trim()
+
+            if (className.isBlank() || authority.isBlank()) {
+                failed += ProviderRegistrationFailure.fromMessage(
+                    className,
+                    authority,
+                    "Malformed manifest provider specification: $spec"
+                )
+                return@forEach
+            }
+
+            val attemptKey = "$className|$authority"
+            val previousAttempt = attempts[attemptKey]
+            if (previousAttempt != null) {
+                val priorFailure = previousAttempt.failure
+                when {
+                    priorFailure != null -> failed += priorFailure.copy(
+                        message = "Not retried for this guest ClassLoader. Original failure: ${priorFailure.message}"
+                    )
+                    previousAttempt.inProgress -> failed += ProviderRegistrationFailure.fromMessage(
+                        className,
+                        authority,
+                        "Reentrant provider initialization detected; provider was not initialized again."
+                    )
+                    providersByAuthority.containsKey(authority) -> successful +=
+                        ProviderRegistrationSuccess(className, authority)
+                    else -> failed += ProviderRegistrationFailure.fromMessage(
+                        className,
+                        authority,
+                        "Provider was initialized previously but its runtime registration was cleared. " +
+                            "Refusing to initialize it a second time with the same guest ClassLoader."
+                    )
                 }
+                return@forEach
+            }
+
+            if (providersByAuthority.containsKey(authority)) {
+                val failure = ProviderRegistrationFailure.fromMessage(
+                    className,
+                    authority,
+                    "Authority is already registered by another guest provider."
+                )
+                attempts[attemptKey] = ProviderAttempt(failure = failure)
+                failed += failure
+                return@forEach
+            }
+
+            // Mark the attempt before loadClass()/constructor/attachInfo() can run guest code.
+            attempts[attemptKey] = ProviderAttempt(inProgress = true)
+            try {
+                val provider = classLoader.loadClass(className)
+                    .getDeclaredConstructor()
+                    .newInstance() as ContentProvider
+
+                val parsed = parsedProviders?.firstOrNull {
+                    it.name == className && (it.authority == authority || it.authority.isNullOrBlank())
+                } ?: parsedProviders?.firstOrNull { it.authority == authority }
+
                 val info = (parsed ?: ProviderInfo()).apply {
                     this.authority = authority
                     this.name = className
                     this.packageName = guestContext.packageName
                     this.applicationInfo = guestContext.applicationInfo
                 }
+
+                // attachInfo() invokes provider.onCreate(); only publish the authority after it succeeds.
                 provider.attachInfo(guestContext, info)
                 providersByAuthority[authority] = provider
+                attempts[attemptKey] = ProviderAttempt()
+                successful += ProviderRegistrationSuccess(className, authority)
+            } catch (failure: Throwable) {
+                val detail = ProviderRegistrationFailure.fromThrowable(
+                    providerClassName = className,
+                    authority = authority,
+                    failure = failure
+                )
+                attempts[attemptKey] = ProviderAttempt(failure = detail)
+                failed += detail
             }
         }
+
+        return ProviderRegistrationResult(
+            successfulProviders = successful.distinctBy { it.authority },
+            failedProviders = failed
+        )
     }
 
     fun query(uri: Uri, projection: Array<String>?, selection: String?, selectionArgs: Array<String>?, sortOrder: String?): Cursor? {

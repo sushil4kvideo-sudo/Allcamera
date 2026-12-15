@@ -280,6 +280,24 @@ private fun SandboxCameraBridgeContent(
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            if (packageName == SamsungCameraStartupRecovery.SAMSUNG_CAMERA_PACKAGE) {
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer
+                    ),
+                    shape = RoundedCornerShape(16.dp)
+                ) {
+                    Text(
+                        text = "Original Samsung Camera UI and proprietary One UI features are unsupported on this host. " +
+                            "Droid Space is using the native Camera2 fallback instead. It uses the host phone's " +
+                            "physical cameras; available controls depend on its Camera2 hardware and permissions.",
+                        modifier = Modifier.padding(14.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                    )
+                }
+            }
+
             AnimatedVisibility(visible = showLogPanel, enter = fadeIn(), exit = fadeOut()) {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
