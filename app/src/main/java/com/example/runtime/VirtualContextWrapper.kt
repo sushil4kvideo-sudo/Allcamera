@@ -53,7 +53,8 @@ class VirtualContextWrapper(
     private val guestResources: Resources?,
     private val guestAssets: AssetManager?,
     private val guestApplicationInfo: ApplicationInfo? = null,
-    private val guestPackageInfo: PackageInfo? = null
+    private val guestPackageInfo: PackageInfo? = null,
+    val guestComponentFactory: android.app.AppComponentFactory? = null
 ) : ContextWrapper(base) {
 
     @Volatile
@@ -255,7 +256,8 @@ class VirtualContextWrapper(
             guestResources = updatedRes ?: guestResources,
             guestAssets = updatedRes?.assets ?: guestAssets,
             guestApplicationInfo = guestApplicationInfo,
-            guestPackageInfo = guestPackageInfo
+            guestPackageInfo = guestPackageInfo,
+            guestComponentFactory = guestComponentFactory
         ).apply {
             guestApplication = this@VirtualContextWrapper.guestApplication
         }

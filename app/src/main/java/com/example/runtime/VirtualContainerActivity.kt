@@ -261,8 +261,13 @@ class VirtualContainerActivity : ComponentActivity() {
                 }
 
                 val stubClass = VirtualRuntimeRegistry.nextStubClass()
+                val guestLaunchIntent = Intent(Intent.ACTION_MAIN).apply {
+                    addCategory(Intent.CATEGORY_LAUNCHER)
+                    setClassName(resolvedAppInfo.packageName, resolvedAppInfo.launchActivity!!)
+                }
                 val launchIntent = Intent(this, stubClass).apply {
                     putExtra(VirtualRuntimeRegistry.EXTRA_TARGET_ACTIVITY, resolvedAppInfo.launchActivity)
+                    putExtra(VirtualRuntimeRegistry.EXTRA_GUEST_LAUNCH_INTENT, guestLaunchIntent)
                 }
                 startActivity(launchIntent)
                 finish()

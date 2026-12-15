@@ -1,6 +1,7 @@
 package com.example.runtime
 
 import android.app.Application
+import android.app.AppComponentFactory
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -31,6 +32,7 @@ data class LoadedGuestRuntime(
     val guestApplication: Application?,
     val dataDir: File,
     val cacheDir: File,
+    val guestComponentFactory: AppComponentFactory? = null,
     var instrumentationActive: Boolean = false,
     var executionMode: String = "PENDING"
 ) {
@@ -225,6 +227,8 @@ object VirtualRuntimeRegistry {
             }
         }
         pkgInfo?.applicationInfo = guestAppInfo
+        // Honor android:appComponentFactory for AndroidX/custom component wrappers.
+        val guestComponentFactory = GuestAppComponentFactory.load(dexClassLoader, guestAppInfo)
         pkgInfo?.activities?.forEach {
             it.applicationInfo = guestAppInfo
             it.packageName = appInfo.packageName
@@ -258,17 +262,18 @@ object VirtualRuntimeRegistry {
             guestResources = guestResources,
             guestAssets = guestResources?.assets,
             guestApplicationInfo = guestAppInfo,
-            guestPackageInfo = pkgInfo
+            guestPackageInfo = pkgInfo,
+            guestComponentFactory = guestComponentFactory
         )
 
         val appClassName = appInfo.applicationClassName?.takeIf { it.isNotBlank() }
-        val createdApplication = if (appClassName != null) {
-            dexClassLoader.loadClass(appClassName)
-                .getDeclaredConstructor()
-                .newInstance() as Application
-        } else {
-            Application()
-        }
+            ?: guestAppInfo.className?.takeIf { it.isNotBlank() }
+            ?: Application::class.java.name
+        val createdApplication = GuestAppComponentFactory.instantiateApplication(
+            factory = guestComponentFactory,
+            classLoader = dexClassLoader,
+            className = appClassName
+        )
 
         appVirtualContext.guestApplication = createdApplication
         val attachMethod = android.content.ContextWrapper::class.java
@@ -323,7 +328,8 @@ object VirtualRuntimeRegistry {
             appVirtualContext = appVirtualContext,
             guestApplication = guestApplication,
             dataDir = dataDir,
-            cacheDir = cacheDir
+            cacheDir = cacheDir,
+            guestComponentFactory = guestComponentFactory
         )
         activeRuntime = runtime
         return runtime
@@ -387,7 +393,8 @@ object VirtualRuntimeRegistry {
             guestResources = runtime.guestResources,
             guestAssets = runtime.guestResources?.assets,
             guestApplicationInfo = runtime.guestApplicationInfo,
-            guestPackageInfo = runtime.guestPackageInfo
+            guestPackageInfo = runtime.guestPackageInfo,
+            guestComponentFactory = runtime.guestComponentFactory
         ).apply {
             guestApplication = runtime.guestApplication
         }
@@ -423,4 +430,5 @@ object VirtualRuntimeRegistry {
     }
 
     const val EXTRA_TARGET_ACTIVITY = "ds_virtual_target_activity"
+    const val EXTRA_GUEST_LAUNCH_INTENT = "ds_guest_original_launch_intent"
 }
