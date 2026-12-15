@@ -12,7 +12,7 @@ object GuestActivityResolver {
             else -> raw
         }
         return normalized.takeIf {
-            it.startsWith(packageName + ".") && it.length > packageName.length + 1
+            it.contains(".") && it.none(Char::isWhitespace)
         }
     }
 
@@ -21,16 +21,25 @@ object GuestActivityResolver {
         persistedDeclarations: List<String>,
         packageManagerActivities: Array<ActivityInfo>?
     ): List<String> {
-        val result = linkedSetOf<String>()
-        persistedDeclarations.forEach { raw ->
-            normalizeGuestClassName(packageName, raw)?.let(result::add)
-        }
+        // PackageManager parses the installed APK itself. Prefer this source over older DB
+        // declarations so stale/corrupt persisted metadata cannot authorize host runtime classes.
+        val packageManagerNames = linkedSetOf<String>()
         packageManagerActivities.orEmpty().forEach { info ->
             // activity-alias names may not be loadable bytecode; resolve to the target class too.
-            normalizeGuestClassName(packageName, info.targetActivity)?.let(result::add)
-            normalizeGuestClassName(packageName, info.name)?.let(result::add)
+            normalizeGuestClassName(packageName, info.targetActivity)?.let(packageManagerNames::add)
+            normalizeGuestClassName(packageName, info.name)?.let(packageManagerNames::add)
         }
-        return result.toList()
+        if (packageManagerNames.isNotEmpty()) return packageManagerNames.toList()
+
+        // Old persisted declarations are used only if PackageManager could not parse activities;
+        // in this fallback path accept only classes inside the guest application package.
+        val persistedNames = linkedSetOf<String>()
+        persistedDeclarations.forEach { raw ->
+            normalizeGuestClassName(packageName, raw)
+                ?.takeIf { it.startsWith(packageName + ".") }
+                ?.let(persistedNames::add)
+        }
+        return persistedNames.toList()
     }
 
     fun resolveRequestedActivity(
