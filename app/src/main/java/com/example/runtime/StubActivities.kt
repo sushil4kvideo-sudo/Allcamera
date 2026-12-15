@@ -164,16 +164,20 @@ open class BaseStubActivity : Activity() {
                 val mRes = ContextThemeWrapper::class.java.getDeclaredField("mResources")
                 mRes.isAccessible = true
                 mRes.set(guest, runtime.guestResources)
+            }
+            runCatching {
                 val mTheme = ContextThemeWrapper::class.java.getDeclaredField("mTheme")
                 mTheme.isAccessible = true
                 mTheme.set(guest, null)
-                runCatching {
-                    val mThemeRes = ContextThemeWrapper::class.java.getDeclaredField("mThemeResource")
-                    mThemeRes.isAccessible = true
-                    mThemeRes.setInt(guest, 0)
-                }
-                guest.setTheme(runtime.resolveActivityTheme(guest.javaClass.name))
             }
+            runCatching {
+                val mThemeRes = ContextThemeWrapper::class.java.getDeclaredField("mThemeResource")
+                mThemeRes.isAccessible = true
+                mThemeRes.setInt(guest, 0)
+            }
+        }
+        runCatching {
+            guest.setTheme(runtime.resolveActivityTheme(guest.javaClass.name))
         }
         val fieldsToCopy = listOf("mWindow", "mWindowManager", "mMainThread", "mUiThread", "mToken", "mComponent", "mIntent")
         fieldsToCopy.forEach { fieldName ->

@@ -153,7 +153,8 @@ object VirtualContentProviderHost {
     fun registerManifestProviders(
         guestContext: VirtualContextWrapper,
         providerSpecs: List<String>,
-        classLoader: ClassLoader
+        classLoader: ClassLoader,
+        parsedProviders: Array<ProviderInfo>? = null
     ) {
         providerSpecs.forEach { spec ->
             val parts = spec.split("|")
@@ -164,7 +165,10 @@ object VirtualContentProviderHost {
 
             runCatching {
                 val provider = classLoader.loadClass(className).getDeclaredConstructor().newInstance() as ContentProvider
-                val info = ProviderInfo().apply {
+                val parsed = parsedProviders?.firstOrNull {
+                    it.name == className || it.authority == authority
+                }
+                val info = (parsed ?: ProviderInfo()).apply {
                     this.authority = authority
                     this.name = className
                     this.packageName = guestContext.packageName

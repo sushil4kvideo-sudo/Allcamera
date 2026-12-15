@@ -98,37 +98,55 @@ class VirtualContainerActivity : ComponentActivity() {
         dataDir.mkdirs()
         cacheDir.mkdirs()
 
+        VirtualRuntimeRegistry.clearRecentCrash()
+
         // Install uncaught exception handler in :sandbox for clean crash reporting & recovery
         val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
-            val cause = throwable.cause ?: throwable
-            val crashMsg = "${cause::class.java.simpleName}: ${cause.message}\n\n${throwable.stackTraceToString().take(1200)}"
-            runCatching {
-                File(dataDir, "last_crash.txt").writeText(
-                    "Thread: ${thread.name}\n${throwable.stackTraceToString()}"
+            val cause = generateSequence(throwable) { it.cause }.last()
+            val recent = VirtualRuntimeRegistry.recentCrashIfAny()
+            val isSuperNotCalled = throwable.javaClass.name.endsWith("SuperNotCalledException") ||
+                cause.javaClass.name.endsWith("SuperNotCalledException") ||
+                throwable.message?.contains("SuperNotCalledException") == true
+            val effectiveMsg = if (isSuperNotCalled && recent != null) {
+                recent.message
+            } else {
+                "${cause::class.java.simpleName}: ${cause.message}\n\n${throwable.stackTraceToString().take(1200)}"
+            }
+            val effectiveAppName = if (isSuperNotCalled && recent != null) recent.appName else appName
+            val effectivePackage = if (isSuperNotCalled && recent != null) recent.packageName else packageName
+
+            if (!(isSuperNotCalled && recent != null)) {
+                runCatching {
+                    File(dataDir, "last_crash.txt").writeText(
+                        "Thread: ${thread.name}\n${throwable.stackTraceToString()}"
+                    )
+                }
+                VirtualRuntimeRegistry.recordVerification(
+                    applicationContext,
+                    "guest_activity_execution",
+                    CompatibilityStatus.UNSUPPORTED,
+                    "Uncaught crash: ${cause::class.java.simpleName}: ${cause.message}"
                 )
             }
-            VirtualRuntimeRegistry.recordVerification(
-                applicationContext,
-                "guest_activity_execution",
-                CompatibilityStatus.UNSUPPORTED,
-                "Uncaught crash: ${cause::class.java.simpleName}: ${cause.message}"
-            )
             val recoveryLaunched = runCatching {
                 val crashIntent = Intent(applicationContext, VirtualContainerActivity::class.java).apply {
-                    putExtra(EXTRA_CRASH_ONLY_MESSAGE, crashMsg)
-                    putExtra(EXTRA_APP_NAME, appName)
-                    putExtra(EXTRA_PACKAGE_NAME, packageName)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                    putExtra(EXTRA_CRASH_ONLY_MESSAGE, effectiveMsg)
+                    putExtra(EXTRA_APP_NAME, effectiveAppName)
+                    putExtra(EXTRA_PACKAGE_NAME, effectivePackage)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
                 }
                 applicationContext.startActivity(crashIntent)
                 true
             }.getOrDefault(false)
 
-            if (recoveryLaunched) {
-                android.os.Process.killProcess(android.os.Process.myPid())
-            } else {
-                previousHandler?.uncaughtException(thread, throwable)
+            if (thread === android.os.Looper.getMainLooper().thread) {
+                if (recoveryLaunched) {
+                    runCatching { Thread.sleep(150) }
+                    android.os.Process.killProcess(android.os.Process.myPid())
+                } else {
+                    previousHandler?.uncaughtException(thread, throwable)
+                }
             }
         }
 
@@ -188,63 +206,95 @@ class VirtualContainerActivity : ComponentActivity() {
             return
         }
 
-        try {
-            VirtualRuntimeRegistry.loadPackage(this, profile, resolvedAppInfo)
-            val hookOk = VirtualInstrumentation.installIfNeeded(this)
-            if (!hookOk) {
-                val hookFailure = VirtualInstrumentation.installFailureReason()
-                val detail = "Guest Activity launch was stopped before creation because Android blocked or changed " +
-                    "the required ActivityThread instrumentation hook: $hookFailure"
+        showLaunchingScreen(resolvedAppInfo.appName, resolvedAppInfo.packageName, profile.name)
+
+        window.decorView.post {
+            try {
+                VirtualRuntimeRegistry.loadPackage(this, profile, resolvedAppInfo)
+                val hookOk = VirtualInstrumentation.installIfNeeded(this)
+                if (!hookOk) {
+                    val hookFailure = VirtualInstrumentation.installFailureReason()
+                    val detail = "Guest Activity launch was stopped before creation because Android blocked or changed " +
+                        "the required ActivityThread instrumentation hook: $hookFailure"
+                    VirtualRuntimeRegistry.recordVerification(
+                        applicationContext,
+                        "guest_activity_execution",
+                        CompatibilityStatus.UNSUPPORTED,
+                        "Launch blocked for ${resolvedAppInfo.packageName}: $detail"
+                    )
+                    showDiagnosticOrCrashScreen(
+                        appName = resolvedAppInfo.appName,
+                        packageName = resolvedAppInfo.packageName,
+                        profile = profile,
+                        isProbe = false,
+                        errorText = detail + "\n\nThe APK passed static inspection only. Runtime compatibility has not been verified.",
+                        traces = listOf(
+                            "[Runtime] Guest Activity was not created.",
+                            "[Hook] $hookFailure",
+                            "[Safety] Manual Activity field-copy fallback was not used because it cannot provide a valid Android Activity lifecycle."
+                        )
+                    )
+                    return@post
+                }
+
+                val stubClass = VirtualRuntimeRegistry.nextStubClass()
+                val launchIntent = Intent(this, stubClass).apply {
+                    putExtra(VirtualRuntimeRegistry.EXTRA_TARGET_ACTIVITY, resolvedAppInfo.launchActivity)
+                }
+                startActivity(launchIntent)
+                finish()
+            } catch (t: Throwable) {
+                val cause = generateSequence(t) { it.cause }.last()
+                val crashMsg = "${cause::class.java.simpleName}: ${cause.message}"
+                runCatching {
+                    File(dataDir, "last_crash.txt").writeText(t.stackTraceToString())
+                }
                 VirtualRuntimeRegistry.recordVerification(
                     applicationContext,
                     "guest_activity_execution",
                     CompatibilityStatus.UNSUPPORTED,
-                    "Launch blocked for ${resolvedAppInfo.packageName}: $detail"
+                    "Launch failed for ${resolvedAppInfo.packageName}: $crashMsg"
                 )
                 showDiagnosticOrCrashScreen(
                     appName = resolvedAppInfo.appName,
                     packageName = resolvedAppInfo.packageName,
                     profile = profile,
                     isProbe = false,
-                    errorText = detail + "\n\nThe APK passed static inspection only. Runtime compatibility has not been verified.",
+                    errorText = "$crashMsg\n\n${t.stackTraceToString().take(1200)}",
                     traces = listOf(
-                        "[Runtime] Guest Activity was not created.",
-                        "[Hook] $hookFailure",
-                        "[Safety] Manual Activity field-copy fallback was not used because it cannot provide a valid Android Activity lifecycle."
+                        "[Failed] Package=${resolvedAppInfo.packageName}",
+                        "[Missing/Blocked] $crashMsg"
                     )
                 )
-                return
             }
+        }
+    }
 
-            val stubClass = VirtualRuntimeRegistry.nextStubClass()
-            val launchIntent = Intent(this, stubClass).apply {
-                putExtra(VirtualRuntimeRegistry.EXTRA_TARGET_ACTIVITY, resolvedAppInfo.launchActivity)
+    private fun showLaunchingScreen(appName: String, packageName: String, profileName: String) {
+        setContent {
+            DroidSpaceTheme(darkTheme = true) {
+                Scaffold(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .safeDrawingPadding(),
+                    containerColor = MaterialTheme.colorScheme.background
+                ) { padding ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(padding)
+                            .padding(24.dp),
+                        verticalArrangement = Arrangement.Center,
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        androidx.compose.material3.CircularProgressIndicator()
+                        Spacer(Modifier.padding(vertical = 10.dp))
+                        Text("Starting $appName", style = MaterialTheme.typography.titleLarge)
+                        Text(packageName, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                        Text("Container: $profileName (:sandbox)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
             }
-            startActivity(launchIntent)
-            finish()
-        } catch (t: Throwable) {
-            val cause = t.cause ?: t
-            val crashMsg = "${cause::class.java.simpleName}: ${cause.message}"
-            runCatching {
-                File(dataDir, "last_crash.txt").writeText(cause.stackTraceToString())
-            }
-            VirtualRuntimeRegistry.recordVerification(
-                applicationContext,
-                "guest_activity_execution",
-                CompatibilityStatus.UNSUPPORTED,
-                "Launch failed for ${resolvedAppInfo.packageName}: $crashMsg"
-            )
-            showDiagnosticOrCrashScreen(
-                appName = resolvedAppInfo.appName,
-                packageName = resolvedAppInfo.packageName,
-                profile = profile,
-                isProbe = false,
-                errorText = "$crashMsg\n\n${cause.stackTraceToString().take(1200)}",
-                traces = listOf(
-                    "[Failed] Package=${resolvedAppInfo.packageName}",
-                    "[Missing/Blocked] $crashMsg"
-                )
-            )
         }
     }
 

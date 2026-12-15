@@ -50,6 +50,13 @@ class VirtualPackageManager(
     private fun isGuestComponent(component: ComponentName?): Boolean =
         component != null && component.packageName == guestPackageName
 
+    private fun matchesName(declared: String?, target: String): Boolean {
+        if (declared.isNullOrBlank()) return false
+        if (declared == target) return true
+        val normalized = if (declared.startsWith(".")) "$guestPackageName$declared" else declared
+        return normalized == target
+    }
+
     private fun resolvedAppInfo(): ApplicationInfo {
         return guestAppInfo ?: ApplicationInfo().apply {
             packageName = guestPackageName
@@ -152,12 +159,13 @@ class VirtualPackageManager(
 
     override fun getActivityInfo(component: ComponentName, flags: Int): ActivityInfo {
         if (isGuestComponent(component)) {
-            return guestPackageInfo?.activities?.firstOrNull { it.name == component.className }
-                ?: ActivityInfo().apply {
-                    packageName = guestPackageName
-                    name = component.className
-                    applicationInfo = resolvedAppInfo()
-                }
+            return guestPackageInfo?.activities?.firstOrNull {
+                matchesName(it.name, component.className) || matchesName(it.targetActivity, component.className)
+            } ?: ActivityInfo().apply {
+                packageName = guestPackageName
+                name = component.className
+                applicationInfo = resolvedAppInfo()
+            }
         }
         return base.getActivityInfo(component, flags)
     }
@@ -172,7 +180,7 @@ class VirtualPackageManager(
 
     override fun getReceiverInfo(component: ComponentName, flags: Int): ActivityInfo {
         if (isGuestComponent(component)) {
-            return guestPackageInfo?.receivers?.firstOrNull { it.name == component.className }
+            return guestPackageInfo?.receivers?.firstOrNull { matchesName(it.name, component.className) }
                 ?: ActivityInfo().apply {
                     packageName = guestPackageName
                     name = component.className
@@ -192,7 +200,7 @@ class VirtualPackageManager(
 
     override fun getServiceInfo(component: ComponentName, flags: Int): ServiceInfo {
         if (isGuestComponent(component)) {
-            return guestPackageInfo?.services?.firstOrNull { it.name == component.className }
+            return guestPackageInfo?.services?.firstOrNull { matchesName(it.name, component.className) }
                 ?: ServiceInfo().apply {
                     packageName = guestPackageName
                     name = component.className
@@ -212,7 +220,7 @@ class VirtualPackageManager(
 
     override fun getProviderInfo(component: ComponentName, flags: Int): ProviderInfo {
         if (isGuestComponent(component)) {
-            return guestPackageInfo?.providers?.firstOrNull { it.name == component.className }
+            return guestPackageInfo?.providers?.firstOrNull { matchesName(it.name, component.className) }
                 ?: ProviderInfo().apply {
                     packageName = guestPackageName
                     name = component.className

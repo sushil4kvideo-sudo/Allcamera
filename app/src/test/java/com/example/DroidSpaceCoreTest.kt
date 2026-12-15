@@ -651,6 +651,35 @@ class DroidSpaceCoreTest {
             "com.droidspace.guestsample.GuestSettingsActivity",
             rewritten.getStringExtra(VirtualRuntimeRegistry.EXTRA_TARGET_ACTIVITY)
         )
+
+        // createConfigurationContext must retain VirtualContextWrapper isolation
+        val cfgCtx = runtime.appVirtualContext.createConfigurationContext(android.content.res.Configuration())
+        assertTrue(cfgCtx is VirtualContextWrapper)
+        assertEquals(installed.packageName, cfgCtx.packageName)
+        assertEquals(runtime.guestApplication, cfgCtx.applicationContext)
+        assertTrue(cfgCtx.packageManager is com.example.runtime.VirtualPackageManager)
+
+        // Crash tracking & ProviderInfo metaData preservation
+        VirtualRuntimeRegistry.clearRecentCrash()
+        VirtualRuntimeRegistry.recordRecentCrash("com.test.crash", "CrashApp", "RootCause: boom")
+        assertEquals("RootCause: boom", VirtualRuntimeRegistry.recentCrashIfAny()?.message)
+        VirtualRuntimeRegistry.clearRecentCrash()
+        assertEquals(null, VirtualRuntimeRegistry.recentCrashIfAny())
+
+        val metaBundle = android.os.Bundle().apply { putString("androidx.startup.test", "androidx.startup") }
+        val parsedProv = android.content.pm.ProviderInfo().apply {
+            name = TestGuestProvider::class.java.name
+            authority = "com.test.meta.provider"
+            metaData = metaBundle
+        }
+        VirtualContentProviderHost.clear()
+        VirtualContentProviderHost.registerManifestProviders(
+            guestContext = runtime.appVirtualContext,
+            providerSpecs = listOf("${TestGuestProvider::class.java.name}|com.test.meta.provider"),
+            classLoader = context.classLoader,
+            parsedProviders = arrayOf(parsedProv)
+        )
+        assertEquals("androidx.startup", parsedProv.metaData.getString("androidx.startup.test"))
     }
 
     private sealed interface SyntheticTag {

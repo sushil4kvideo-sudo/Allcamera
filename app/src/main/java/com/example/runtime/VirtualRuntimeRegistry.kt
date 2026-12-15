@@ -35,7 +35,11 @@ data class LoadedGuestRuntime(
     var executionMode: String = "PENDING"
 ) {
     fun resolveActivityInfo(className: String): android.content.pm.ActivityInfo? =
-        guestPackageInfo?.activities?.firstOrNull { it.name == className }
+        guestPackageInfo?.activities?.firstOrNull {
+            val resolvedName = if (it.name?.startsWith(".") == true) "${appInfo.packageName}${it.name}" else it.name
+            val resolvedTarget = if (it.targetActivity?.startsWith(".") == true) "${appInfo.packageName}${it.targetActivity}" else it.targetActivity
+            resolvedName == className || resolvedTarget == className
+        }
 
     fun resolveActivityTheme(className: String): Int {
         val actInfo = resolveActivityInfo(className)
@@ -65,6 +69,46 @@ object VirtualRuntimeRegistry {
         StubActivitySingleTop::class.java.name,
         StubActivitySingleTask::class.java.name
     )
+
+    private val crashedActivities = java.util.Collections.newSetFromMap(
+        java.util.WeakHashMap<android.app.Activity, Boolean>()
+    )
+
+    @Volatile
+    private var lastCrashRecord: RecentGuestCrash? = null
+
+    data class RecentGuestCrash(
+        val packageName: String,
+        val appName: String,
+        val message: String,
+        val timestampMs: Long
+    )
+
+    fun markActivityCrashed(activity: android.app.Activity) {
+        synchronized(crashedActivities) {
+            crashedActivities.add(activity)
+        }
+    }
+
+    fun isActivityCrashed(activity: android.app.Activity?): Boolean {
+        if (activity == null) return false
+        synchronized(crashedActivities) {
+            return crashedActivities.contains(activity)
+        }
+    }
+
+    fun recordRecentCrash(packageName: String, appName: String, message: String) {
+        lastCrashRecord = RecentGuestCrash(packageName, appName, message, System.currentTimeMillis())
+    }
+
+    fun recentCrashIfAny(maxAgeMs: Long = 5_000L): RecentGuestCrash? {
+        val rec = lastCrashRecord ?: return null
+        return if (System.currentTimeMillis() - rec.timestampMs <= maxAgeMs) rec else null
+    }
+
+    fun clearRecentCrash() {
+        lastCrashRecord = null
+    }
 
     fun isStubActivity(className: String): Boolean = className in stubClassNames
 
@@ -191,6 +235,7 @@ object VirtualRuntimeRegistry {
 
         var guestApplication: Application? = null
         var guestApplicationStartupDegraded = false
+        var providersRegistered = false
         val appClassName = appInfo.applicationClassName?.takeIf { it.isNotBlank() }
         if (appClassName != null) {
             try {
@@ -201,6 +246,14 @@ object VirtualRuntimeRegistry {
                     .getDeclaredMethod("attachBaseContext", Context::class.java)
                 attachMethod.isAccessible = true
                 attachMethod.invoke(created, appVirtualContext)
+                // Match Android ActivityThread: ContentProviders initialize after attachBaseContext & before Application.onCreate
+                VirtualContentProviderHost.registerManifestProviders(
+                    guestContext = appVirtualContext,
+                    providerSpecs = appInfo.declaredProviders,
+                    classLoader = dexClassLoader,
+                    parsedProviders = pkgInfo?.providers
+                )
+                providersRegistered = true
                 created.onCreate()
                 guestApplication = created
                 recordVerification(
@@ -238,11 +291,14 @@ object VirtualRuntimeRegistry {
             guestApplication = createDefaultGuestApplication(appVirtualContext)
         }
 
-        VirtualContentProviderHost.registerManifestProviders(
-            guestContext = appVirtualContext,
-            providerSpecs = appInfo.declaredProviders,
-            classLoader = dexClassLoader
-        )
+        if (!providersRegistered) {
+            VirtualContentProviderHost.registerManifestProviders(
+                guestContext = appVirtualContext,
+                providerSpecs = appInfo.declaredProviders,
+                classLoader = dexClassLoader,
+                parsedProviders = pkgInfo?.providers
+            )
+        }
 
         val runtime = LoadedGuestRuntime(
             profile = profile,

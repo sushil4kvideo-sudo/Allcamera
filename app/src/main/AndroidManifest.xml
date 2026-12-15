@@ -23,8 +23,7 @@
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
-        android:supportsRtl="true"
-        android:theme="@style/Theme.MyApplication">
+        android:supportsRtl="true">
 
         <activity
             android:name=".MainActivity"
@@ -43,31 +42,27 @@
             android:exported="false"
             android:label="@string/sandbox_process_label"
             android:process=":sandbox"
-            android:theme="@style/Theme.MyApplication" />
+            android:theme="@style/Theme.DroidSpace.Sandbox" />
 
         <!-- Pre-declared Stub Activities (BlackBox/VirtualApp style) for guest multi-activity routing -->
         <activity
             android:name=".runtime.StubActivityP0"
             android:exported="false"
-            android:process=":sandbox"
-            android:theme="@style/Theme.MyApplication" />
+            android:process=":sandbox" />
         <activity
             android:name=".runtime.StubActivityP1"
             android:exported="false"
-            android:process=":sandbox"
-            android:theme="@style/Theme.MyApplication" />
+            android:process=":sandbox" />
         <activity
             android:name=".runtime.StubActivitySingleTop"
             android:exported="false"
             android:launchMode="singleTop"
-            android:process=":sandbox"
-            android:theme="@style/Theme.MyApplication" />
+            android:process=":sandbox" />
         <activity
             android:name=".runtime.StubActivitySingleTask"
             android:exported="false"
             android:launchMode="singleTask"
-            android:process=":sandbox"
-            android:theme="@style/Theme.MyApplication" />
+            android:process=":sandbox" />
 
         <!-- Pre-declared Stub Service & Provider Proxy inside :sandbox -->
         <service

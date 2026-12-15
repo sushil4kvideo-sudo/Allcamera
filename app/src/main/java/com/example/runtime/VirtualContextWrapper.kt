@@ -240,8 +240,30 @@ class VirtualContextWrapper(
 
     override fun createConfigurationContext(overrideConfiguration: Configuration): Context {
         val merged = DeviceIdentityVirtualizer.createVirtualConfiguration(overrideConfiguration, profile)
-        return super.createConfigurationContext(merged)
+        val configBase = super.createConfigurationContext(merged)
+        val updatedRes = guestResources?.let { res ->
+            @Suppress("DEPRECATION")
+            Resources(res.assets, res.displayMetrics, merged)
+        }
+        return VirtualContextWrapper(
+            base = configBase,
+            profile = profile,
+            appInfoModel = appInfoModel,
+            virtualDataDir = virtualDataDir,
+            virtualCacheDir = virtualCacheDir,
+            guestClassLoader = guestClassLoader,
+            guestResources = updatedRes ?: guestResources,
+            guestAssets = updatedRes?.assets ?: guestAssets,
+            guestApplicationInfo = guestApplicationInfo,
+            guestPackageInfo = guestPackageInfo
+        ).apply {
+            guestApplication = this@VirtualContextWrapper.guestApplication
+        }
     }
+
+    override fun createDeviceProtectedStorageContext(): Context = this
+
+    override fun isDeviceProtectedStorage(): Boolean = false
 
     override fun checkSelfPermission(permission: String): Int {
         val granted = runCatching {

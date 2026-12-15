@@ -89,6 +89,10 @@ class VirtualInstrumentation(
     override fun callActivityOnStart(activity: Activity?) {
         val runtime = VirtualRuntimeRegistry.activeRuntime
         if (activity != null && runtime != null && activity.javaClass.classLoader === runtime.dexClassLoader) {
+            if (VirtualRuntimeRegistry.isActivityCrashed(activity)) {
+                markActivityCalled(activity)
+                return
+            }
             try {
                 base.callActivityOnStart(activity)
             } catch (t: Throwable) {
@@ -102,6 +106,10 @@ class VirtualInstrumentation(
     override fun callActivityOnResume(activity: Activity?) {
         val runtime = VirtualRuntimeRegistry.activeRuntime
         if (activity != null && runtime != null && activity.javaClass.classLoader === runtime.dexClassLoader) {
+            if (VirtualRuntimeRegistry.isActivityCrashed(activity)) {
+                markActivityCalled(activity)
+                return
+            }
             try {
                 base.callActivityOnResume(activity)
                 VirtualRuntimeRegistry.recordVerification(
@@ -223,14 +231,60 @@ class VirtualInstrumentation(
     }
 
     private fun handleGuestLifecycleCrash(activity: Activity, runtime: LoadedGuestRuntime, t: Throwable) {
+        VirtualRuntimeRegistry.markActivityCrashed(activity)
+        markActivityCalled(activity)
         val cause = generateSequence(t) { it.cause }.last()
         val msg = "${cause::class.java.simpleName}: ${cause.message}\n\n${cause.stackTraceToString()}"
         recordGuestCrash(runtime, msg, "Launch failed for ${runtime.appInfo.packageName}: ${cause::class.java.simpleName}: ${cause.message}")
-        launchCrashRecoveryScreen(activity, runtime, msg)
-        runCatching { activity.finish() }
+        renderInlineCrashView(activity, runtime, msg)
+        val launched = launchCrashRecoveryScreen(activity, runtime, msg)
+        if (launched) {
+            runCatching { activity.finish() }
+        }
+    }
+
+    private fun markActivityCalled(activity: Activity) {
+        runCatching {
+            val f = Activity::class.java.getDeclaredField("mCalled")
+            f.isAccessible = true
+            f.setBoolean(activity, true)
+        }
+    }
+
+    private fun renderInlineCrashView(activity: Activity, runtime: LoadedGuestRuntime, msg: String) {
+        runCatching {
+            val root = android.widget.ScrollView(appContext).apply {
+                setBackgroundColor(android.graphics.Color.parseColor("#0A0F1A"))
+            }
+            val col = android.widget.LinearLayout(appContext).apply {
+                orientation = android.widget.LinearLayout.VERTICAL
+                setPadding(48, 96, 48, 48)
+            }
+            val title = android.widget.TextView(appContext).apply {
+                text = "GUEST CRASH RECOVERY (${runtime.appInfo.appName})"
+                textSize = 16f
+                setTextColor(android.graphics.Color.parseColor("#F87171"))
+            }
+            val body = android.widget.TextView(appContext).apply {
+                text = msg.take(2500)
+                textSize = 12f
+                setTextColor(android.graphics.Color.parseColor("#E2E8F0"))
+                setPadding(0, 24, 0, 24)
+            }
+            val closeBtn = android.widget.Button(appContext).apply {
+                text = "Close"
+                setOnClickListener { activity.finish() }
+            }
+            col.addView(title)
+            col.addView(closeBtn)
+            col.addView(body)
+            root.addView(col)
+            activity.setContentView(root)
+        }
     }
 
     private fun recordGuestCrash(runtime: LoadedGuestRuntime, fullTrace: String, summary: String) {
+        VirtualRuntimeRegistry.recordRecentCrash(runtime.appInfo.packageName, runtime.appInfo.appName, fullTrace)
         runCatching {
             java.io.File(runtime.dataDir, "last_crash.txt").writeText(fullTrace)
         }
@@ -242,56 +296,67 @@ class VirtualInstrumentation(
         )
     }
 
-    private fun launchCrashRecoveryScreen(caller: Context, runtime: LoadedGuestRuntime, msg: String) {
+    private fun launchCrashRecoveryScreen(caller: Context, runtime: LoadedGuestRuntime, msg: String): Boolean {
         val errIntent = Intent(caller, VirtualContainerActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            if (caller !is Activity) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
             putExtra(VirtualContainerActivity.EXTRA_CRASH_ONLY_MESSAGE, msg)
             putExtra(VirtualContainerActivity.EXTRA_APP_NAME, runtime.appInfo.appName)
             putExtra(VirtualContainerActivity.EXTRA_PACKAGE_NAME, runtime.appInfo.packageName)
         }
-        runCatching { caller.startActivity(errIntent) }
+        return runCatching {
+            caller.startActivity(errIntent)
+            true
+        }.getOrDefault(false)
     }
 
     private fun patchGuestActivityContext(activity: Activity, runtime: LoadedGuestRuntime) {
-        val vCtx = VirtualRuntimeRegistry.createActivityVirtualContext(activity.baseContext, runtime)
+        val rawBase = activity.baseContext
+        if (rawBase is VirtualContextWrapper) return
+        val vCtx = VirtualRuntimeRegistry.createActivityVirtualContext(rawBase, runtime)
 
-        // Patch ContextWrapper.mBase -> VirtualContextWrapper
+        // 1. Patch ContextWrapper.mBase -> VirtualContextWrapper
         runCatching {
             val mBaseField = ContextWrapper::class.java.getDeclaredField("mBase")
             mBaseField.isAccessible = true
             mBaseField.set(activity, vCtx)
         }
 
-        // Reset ContextThemeWrapper.mInflater so LayoutInflater is never bound to stale host ContextImpl
+        // 2. Reset ContextThemeWrapper.mInflater so LayoutInflater is never bound to stale host ContextImpl
         runCatching {
             val mInflaterField = ContextThemeWrapper::class.java.getDeclaredField("mInflater")
             mInflaterField.isAccessible = true
             mInflaterField.set(activity, null)
         }
 
-        // Patch ContextThemeWrapper.mResources & apply the guest Activity's REAL manifest theme
+        // 3. Patch ContextThemeWrapper.mResources, mTheme, mThemeResource independently
+        // (On Android 14-16 some fields may be hidden-API gated; isolating each ensures setTheme() always runs!)
         if (runtime.guestResources != null) {
             runCatching {
                 val mResField = ContextThemeWrapper::class.java.getDeclaredField("mResources")
                 mResField.isAccessible = true
                 mResField.set(activity, runtime.guestResources)
-
+            }
+            runCatching {
                 val mThemeField = ContextThemeWrapper::class.java.getDeclaredField("mTheme")
                 mThemeField.isAccessible = true
                 mThemeField.set(activity, null)
-
-                runCatching {
-                    val mThemeResField = ContextThemeWrapper::class.java.getDeclaredField("mThemeResource")
-                    mThemeResField.isAccessible = true
-                    mThemeResField.setInt(activity, 0)
-                }
-
-                val guestThemeRes = runtime.resolveActivityTheme(activity.javaClass.name)
-                activity.setTheme(guestThemeRes)
+            }
+            runCatching {
+                val mThemeResField = ContextThemeWrapper::class.java.getDeclaredField("mThemeResource")
+                mThemeResField.isAccessible = true
+                mThemeResField.setInt(activity, 0)
             }
         }
 
-        // Refresh PhoneWindow's cached LayoutInflater & mWindowStyle (created during Activity.attach before mBase was patched)
+        val guestThemeRes = runtime.resolveActivityTheme(activity.javaClass.name)
+        runCatching {
+            activity.setTheme(guestThemeRes)
+        }
+
+        // 4. Refresh PhoneWindow's cached LayoutInflater & mWindowStyle
         runCatching {
             val window = activity.window
             if (window != null) {
@@ -308,7 +373,7 @@ class VirtualInstrumentation(
             }
         }
 
-        // Patch Activity.mComponent & Activity.mActivityInfo to guest component metadata
+        // 5. Patch Activity.mComponent & Activity.mActivityInfo to guest component metadata
         runCatching {
             val mComponentField = Activity::class.java.getDeclaredField("mComponent")
             mComponentField.isAccessible = true
@@ -325,7 +390,7 @@ class VirtualInstrumentation(
             }
         }
 
-        // Attach instantiated guest Application
+        // 6. Attach instantiated guest Application
         if (runtime.guestApplication != null) {
             runCatching {
                 val mAppField = Activity::class.java.getDeclaredField("mApplication")
