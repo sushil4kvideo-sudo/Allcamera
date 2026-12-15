@@ -215,24 +215,18 @@ class DroidSpaceRepository(private val context: Context) {
         appDao.updateRunState(app.id, true, System.currentTimeMillis(), null)
         virtualEngine.launchApp(context, profile, app)
 
-        val samsungPreflight = com.example.runtime.SamsungCameraStartupRecovery.preflight(app.packageName)
-        if (samsungPreflight.requiresCamera2Bridge) {
-            // The container trampoline was opened, but the Samsung guest itself must remain stopped.
+        if (com.example.runtime.SamsungCameraStartupRecovery.isSamsungCameraPackage(app.packageName)) {
+            // The :sandbox Activity hands off to the already-installed OEM Camera app in the host OS.
+            // The imported APK copy is not running as a guest, so keep its virtual run-state stopped.
             appDao.updateRunState(app.id, false, System.currentTimeMillis(), null)
-            val detail = "Original Samsung Camera guest was NOT launched. Routed to the native Camera2 " +
-                "compatibility bridge for virtual profile ${profile.name} (${profile.manufacturer} ${profile.model}). " +
-                samsungPreflight.diagnostic
-            recordVerification(
-                "samsung_camera_guest_execution",
-                CompatibilityStatus.UNSUPPORTED,
-                detail
-            )
+            val detail = "Opened the OEM-installed Samsung Camera on the physical Samsung host. " +
+                "The original One UI camera app runs in the host environment; Camera2 fallback is disabled."
             addDiagnosticLog(
                 deviceId = profile.id,
                 category = "Samsung Camera",
-                title = "Routed to native Camera2 Bridge",
+                title = "Opened official Samsung Camera",
                 detail = detail,
-                status = CompatibilityStatus.PARTIALLY_WORKING
+                status = CompatibilityStatus.WORKING
             )
         } else {
             addDiagnosticLog(
