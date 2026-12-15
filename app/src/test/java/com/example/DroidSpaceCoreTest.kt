@@ -32,6 +32,7 @@ import com.example.profilemanager.DeviceProfilePresets
 import com.example.runtime.StubActivityP0
 import com.example.runtime.StubActivityP1
 import com.example.runtime.SamsungCameraStartupRecovery
+import com.example.runtime.VirtualContainerActivity
 import com.example.runtime.VirtualBroadcastRouter
 import com.example.runtime.VirtualContentProviderHost
 import com.example.runtime.VirtualContextWrapper
